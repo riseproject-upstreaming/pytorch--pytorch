@@ -8,6 +8,11 @@
 #include <ATen/native/cpu/utils.h>
 #include <cmath>
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvConvKernels.h>
+#endif
+
 namespace at::native {
 
 namespace {
@@ -18,6 +23,36 @@ inline void cadd(
     const scalar_t* x,
     const scalar_t* y,
     int64_t n) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  if constexpr (std::is_same_v<scalar_t, float>) {
+    rvv_conv::cadd_f32_rvv(z, x, y, n);
+    return;
+  } else if constexpr (std::is_same_v<scalar_t, double>) {
+    rvv_conv::cadd_f64_rvv(z, x, y, n);
+    return;
+  } else if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+    static_assert(sizeof(at::BFloat16) == sizeof(uint16_t));
+    rvv_conv::cadd_bf16_rvv(
+        reinterpret_cast<uint16_t*>(z),
+        reinterpret_cast<const uint16_t*>(x),
+        reinterpret_cast<const uint16_t*>(y),
+        n);
+    return;
+  }
+#if defined(HAVE_RVV_ZVFH)
+  else if constexpr (std::is_same_v<scalar_t, at::Half>) {
+    if (at::cpu::is_riscv_zvfh_supported()) {
+      static_assert(sizeof(at::Half) == sizeof(uint16_t));
+      rvv_conv::cadd_fp16_zvfh(
+          reinterpret_cast<uint16_t*>(z),
+          reinterpret_cast<const uint16_t*>(x),
+          reinterpret_cast<const uint16_t*>(y),
+          n);
+      return;
+    }
+  }
+#endif
+#endif
   using Vec = vec::Vectorized<scalar_t>;
   // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
   char* ptrs[] = {reinterpret_cast<char*>(z),

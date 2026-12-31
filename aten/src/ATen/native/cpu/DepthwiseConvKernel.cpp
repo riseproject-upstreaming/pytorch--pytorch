@@ -15,6 +15,7 @@
 #include <arm_neon.h>
 #elif defined(__riscv_v_intrinsic) && __riscv_v_intrinsic>=12000
 #include <riscv_vector.h>
+#include <ATen/native/cpu/RvvConvKernels.h>
 #endif
 
 namespace at::native {
@@ -565,8 +566,111 @@ Tensor _convolution_depthwise3x3_winograd(
   return output;
 }
 
+#if defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+Tensor _convolution_depthwise_rvv(
+    const Tensor& input,
+    const Tensor& weight,
+    const Tensor& bias_potentially_undefined,
+    const IntArrayRef stride,
+    const IntArrayRef padding,
+    const IntArrayRef dilation,
+    const int64_t groups) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const int64_t batch = input.size(0);
+  const int64_t in_c = input.size(1);
+  const int64_t in_h = input.size(2);
+  const int64_t in_w = input.size(3);
+  const int64_t out_c = weight.size(0);
+  const int64_t kH = weight.size(2);
+  const int64_t kW = weight.size(3);
+  const int64_t dH = stride[0];
+  const int64_t dW = stride[1];
+  const int64_t padH = padding[0];
+  const int64_t padW = padding[1];
+  const int64_t dilH = dilation[0];
+  const int64_t dilW = dilation[1];
+  const int64_t out_h = (in_h + 2 * padH - dilH * (kH - 1) - 1) / dH + 1;
+  const int64_t out_w = (in_w + 2 * padW - dilW * (kW - 1) - 1) / dW + 1;
+
+  Tensor output = at::empty({batch, out_c, out_h, out_w}, input.options());
+  const float* in_data = input.const_data_ptr<float>();
+  const float* w_data = weight.const_data_ptr<float>();
+  const float* b_data = bias_potentially_undefined.defined()
+      ? bias_potentially_undefined.const_data_ptr<float>()
+      : nullptr;
+  float* out_data = output.data_ptr<float>();
+
+  const int64_t in_hw = in_h * in_w;
+  const int64_t out_hw = out_h * out_w;
+  const int64_t k_hw = kH * kW;
+  const int64_t multiplier = out_c / groups;
+
+  at::parallel_for(0, batch * out_c, 0, [&](int64_t start, int64_t end) {
+    for (const auto idx : c10::irange(start, end)) {
+      const int64_t n = idx / out_c;
+      const int64_t oc = idx % out_c;
+      const int64_t ic = oc / multiplier;
+      const float bias_val = b_data ? b_data[oc] : 0.0f;
+      rvv_conv::depthwise_conv2d_plane_f32_rvv(
+          in_data + (n * in_c + ic) * in_hw,
+          w_data + oc * k_hw,
+          bias_val,
+          out_data + idx * out_hw,
+          in_h, in_w, out_h, out_w,
+          kH, kW, dH, dW, padH, padW, dilH, dilW);
+    }
+  });
+  return output;
+#else
+  TORCH_INTERNAL_ASSERT(false, "convolution_depthwise_rvv_stub called without RVV support");
+#endif
+}
+
+Tensor _convolution_direct_3x3_rvv(
+    const Tensor& input,
+    const Tensor& weight,
+    const Tensor& bias_potentially_undefined) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const int64_t batch = input.size(0);
+  const int64_t in_c = input.size(1);
+  const int64_t H = input.size(2);
+  const int64_t W = input.size(3);
+  const int64_t out_c = weight.size(0);
+  Tensor output = at::empty({batch, out_c, H, W}, input.options());
+  const float* in_data = input.const_data_ptr<float>();
+  const float* w_data = weight.const_data_ptr<float>();
+  const float* b_data = bias_potentially_undefined.defined()
+      ? bias_potentially_undefined.const_data_ptr<float>()
+      : nullptr;
+  float* out_data = output.data_ptr<float>();
+  const int64_t hw = H * W;
+
+  at::parallel_for(0, batch * out_c, 0, [&](int64_t start, int64_t end) {
+    for (const auto idx : c10::irange(start, end)) {
+      const int64_t n = idx / out_c;
+      const int64_t oc = idx % out_c;
+      const float bias_val = b_data ? b_data[oc] : 0.0f;
+      rvv_conv::direct_conv2d_3x3_s1p1_oc_f32_rvv(
+          in_data + n * in_c * hw,
+          w_data + oc * in_c * 9,
+          bias_val,
+          out_data + idx * hw,
+          in_c, H, W);
+    }
+  });
+  return output;
+#else
+  TORCH_INTERNAL_ASSERT(false, "convolution_direct_3x3_rvv_stub called without RVV support");
+#endif
+}
+#endif // defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+
 }  // namespace
 
 ALSO_REGISTER_AVX512_DISPATCH(convolution_depthwise3x3_winograd_stub, &_convolution_depthwise3x3_winograd)
+#if defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+ALSO_REGISTER_RVV_DISPATCH(convolution_depthwise_rvv_stub, &_convolution_depthwise_rvv)
+ALSO_REGISTER_RVV_DISPATCH(convolution_direct_3x3_rvv_stub, &_convolution_direct_3x3_rvv)
+#endif
 
 }  // namespace at::native

@@ -4455,6 +4455,35 @@ class TestConvolutionNNCPU(NNTestCase):
                         ).to(dtype)
                         self.assertEqual(out, ref, rtol=1e-3, atol=1e-4)
 
+    @onlyCPU
+    @dtypes(torch.float32)
+    def test_conv2d_general_depthwise_and_direct_3x3_parity(self, device, dtype):
+        torch.manual_seed(23)
+        for k_size, pad, stride in [(5, 2, 1), (7, 3, 1), (3, 1, 2)]:
+            c = 8
+            x = torch.randn(2, c, 19, 23, dtype=dtype, device=device)
+            w = torch.randn(c, 1, k_size, k_size, dtype=dtype, device=device)
+            b = torch.randn(c, dtype=dtype, device=device)
+            out = F.conv2d(x, w, b, stride=stride, padding=pad, groups=c)
+            ref = F.conv2d(
+                x.double(), w.double(), b.double(), stride=stride, padding=pad, groups=c
+            ).to(dtype)
+            self.assertEqual(out, ref, rtol=1e-4, atol=1e-4)
+
+        x3 = torch.randn(2, 12, 19, 23, dtype=dtype, device=device)
+        w3 = torch.randn(16, 12, 3, 3, dtype=dtype, device=device)
+        b3 = torch.randn(16, dtype=dtype, device=device)
+        out3 = F.conv2d(x3, w3, b3, stride=1, padding=1)
+        ref3 = F.conv2d(x3.double(), w3.double(), b3.double(), stride=1, padding=1).to(dtype)
+        self.assertEqual(out3, ref3, rtol=1e-4, atol=1e-4)
+
+        x1 = torch.randn(2, 12, 67, dtype=dtype, device=device)
+        w1 = torch.randn(16, 12, 3, dtype=dtype, device=device)
+        b1 = torch.randn(16, dtype=dtype, device=device)
+        out1 = F.conv1d(x1, w1, b1, stride=1, padding=1)
+        ref1 = F.conv1d(x1.double(), w1.double(), b1.double(), stride=1, padding=1).to(dtype)
+        self.assertEqual(out1, ref1, rtol=1e-4, atol=1e-4)
+
 
 class TestConvolutionNNCUDA(NNTestCase):
     """CUDA/cuDNN-specific convolution tests."""
