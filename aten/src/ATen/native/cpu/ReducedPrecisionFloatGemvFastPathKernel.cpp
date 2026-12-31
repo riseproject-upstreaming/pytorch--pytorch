@@ -493,19 +493,51 @@ float bf16_dot_with_fp32_arith(const at::BFloat16* vec1, const at::BFloat16* vec
 #if COMPILER_SUPPORTS_BF16_TARGET
   if (cpuinfo_has_arm_bf16()) {
     return dot_with_fp32_arith_bfdot(vec1, vec2, len);
-  } else
-#endif // COMPILER_SUPPORTS_BF16_TARGET
-  {
-    return dot_with_fp32_arith_no_bfdot(vec1, vec2, len);
   }
+  return dot_with_fp32_arith_no_bfdot(vec1, vec2, len);
+#elif defined(CPU_CAPABILITY_RVV)
+  static_assert(sizeof(at::BFloat16) == sizeof(uint16_t));
+  return rvv_gemm::bf16_dot_rvv(
+      reinterpret_cast<const uint16_t*>(vec1),
+      reinterpret_cast<const uint16_t*>(vec2),
+      len);
+#else
+  return dot_with_fp32_arith_no_bfdot(vec1, vec2, len);
+#endif
 }
 
 void bf16_gemv_trans_fp32_arith_by_dot_products(const int m, const int n, const at::BFloat16* a, const int64_t lda, const at::BFloat16 *x, at::BFloat16* y, int incy) {
+#if defined(CPU_CAPABILITY_RVV)
+  static_assert(sizeof(at::BFloat16) == sizeof(uint16_t));
+  const auto* x_u16 = reinterpret_cast<const uint16_t*>(x);
+  const auto* a_u16 = reinterpret_cast<const uint16_t*>(a);
+  parallel_for(0, n, 4, [&](int64_t begin, int64_t end) {
+    int64_t i = begin;
+    for (; i + 4 <= end; i += 4) {
+      float dots[4];
+      rvv_gemm::bf16_dot4_rvv(
+          x_u16,
+          a_u16 + lda * (i + 0),
+          a_u16 + lda * (i + 1),
+          a_u16 + lda * (i + 2),
+          a_u16 + lda * (i + 3),
+          m,
+          dots);
+      for (int r = 0; r < 4; ++r) {
+        y[(i + r) * incy] = dots[r];
+      }
+    }
+    for (; i < end; ++i) {
+      y[i * incy] = rvv_gemm::bf16_dot_rvv(x_u16, a_u16 + lda * i, m);
+    }
+  });
+#else
   parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
     for (const auto i : c10::irange(begin, end)) {
       y[i * incy] = bf16_dot_with_fp32_arith(x, a + lda * i, m);
     }
   });
+#endif
 }
 
 void bf16_gemv_trans(

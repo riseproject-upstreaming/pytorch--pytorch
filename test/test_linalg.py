@@ -13928,7 +13928,7 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
         with self.assertRaisesRegex(RuntimeError, r"\|pivot\| <= LD\.size\(-2\)"):
             torch.linalg.ldl_solve(LD, bad, B, hermitian=hermitian)
 
-    @dtypes(torch.half)
+    @dtypes(torch.half, torch.bfloat16)
     def test_reduced_precision_gemm_gemv_cpu(self, device, dtype):
         # Covers all 4 transpose combinations, odd/tail sizes, alpha/beta
         # edge cases (including beta=0 with NaN in out), and n=1 GEMV.
