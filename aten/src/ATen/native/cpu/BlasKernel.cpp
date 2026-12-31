@@ -543,6 +543,90 @@ void bf16_gemm_rvv_(
     }
   });
 }
+
+void f32_gemm_rvv_(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const float* a,
+    int64_t lda,
+    const float* b,
+    int64_t ldb,
+    float beta,
+    float* c,
+    int64_t ldc) {
+  if (m == 0 || n == 0) {
+    return;
+  }
+  if (k == 0 || alpha == 0.0f) {
+    scale_(m, n, beta, c, ldc);
+    return;
+  }
+
+  const bool ta = (transa != TransposeType::NoTranspose);
+  const bool tb = (transb != TransposeType::NoTranspose);
+
+  if (n == 1 && ta && !tb) {
+    const int64_t m_groups = (m + 3) / 4;
+    const int64_t grain = (k <= 32767 / m) ? m_groups : 1;
+    parallel_for(0, m_groups, grain, [&](int64_t begin, int64_t end) {
+      for (const auto g : c10::irange(begin, end)) {
+        const int64_t i = g * 4;
+        if (i + 4 <= m) {
+          float out[4];
+          rvv_gemm::f32_dot4_rvv(
+              b, a + i * lda, a + (i + 1) * lda, a + (i + 2) * lda, a + (i + 3) * lda, k, out);
+          for (int r = 0; r < 4; ++r) {
+            c[i + r] = (beta == 0.0f) ? (alpha * out[r]) : (beta * c[i + r] + alpha * out[r]);
+          }
+        } else {
+          for (int64_t r = i; r < m; ++r) {
+            float d = rvv_gemm::f32_dot_rvv(b, a + r * lda, k);
+            c[r] = (beta == 0.0f) ? (alpha * d) : (beta * c[r] + alpha * d);
+          }
+        }
+      }
+    });
+    return;
+  }
+
+  const size_t mr = __riscv_vsetvlmax_e32m2();
+  const int64_t mr_i64 = static_cast<int64_t>(mr);
+  const int64_t m_blocks = (m + mr_i64 - 1) / mr_i64;
+  const int64_t n_blocks = (n + rvv_gemm::kGemmNr - 1) / rvv_gemm::kGemmNr;
+  const int64_t total_blocks = m_blocks * n_blocks;
+  const int64_t grain = (k <= (32767 / m) / n) ? total_blocks : 1;
+
+  parallel_for(0, total_blocks, grain, [&](int64_t begin, int64_t end) {
+    std::vector<float> a_pack;
+    if (ta) {
+      a_pack.resize(rvv_gemm::kGemmKc * mr);
+    }
+    for (const auto blk : c10::irange(begin, end)) {
+      const int64_t jb = blk / m_blocks;
+      const int64_t ib = blk % m_blocks;
+      const int64_t j0 = jb * rvv_gemm::kGemmNr;
+      const int64_t nr = std::min<int64_t>(rvv_gemm::kGemmNr, n - j0);
+      const int64_t i0 = ib * mr_i64;
+      const size_t vl = __riscv_vsetvl_e32m2(m - i0);
+
+      if (nr == rvv_gemm::kGemmNr) {
+        rvv_gemm::f32_panel_m2x8_rvv(
+            ta, tb, vl, k, alpha, beta,
+            a, lda, i0, b, ldb, j0,
+            a_pack.data(), c, ldc);
+      } else {
+        rvv_gemm::f32_panel_m2_tail_rvv(
+            ta, tb, vl, nr, k, alpha, beta,
+            a, lda, i0, b, ldb, j0,
+            a_pack.data(), c, ldc);
+      }
+    }
+  });
+}
 #endif // defined(__aarch64__) && !defined(C10_MOBILE)
 
 #if !defined(C10_MOBILE)
@@ -636,6 +720,10 @@ void gemm_core_(
 #endif
   if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
     bf16_gemm_rvv_(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    return;
+  }
+  if constexpr (std::is_same_v<scalar_t, float> && std::is_same_v<out_t, float>) {
+    f32_gemm_rvv_(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     return;
   }
 #endif

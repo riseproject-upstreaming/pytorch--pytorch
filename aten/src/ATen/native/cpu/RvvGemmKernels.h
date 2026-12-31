@@ -614,6 +614,225 @@ inline void bf16_panel_m2_tail_rvv(
   }
 }
 
+// ---------------- FP32 (RVV 1.0) GEMM and GEMV leaf kernels ----------------
+
+inline void pack_a_trans_f32(
+    size_t vl,
+    int64_t kc,
+    const float* a,
+    int64_t lda,
+    int64_t i0,
+    int64_t l0,
+    float* a_pack) {
+  for (size_t ii = 0; ii < vl; ++ii) {
+    const float* src = a + (i0 + static_cast<int64_t>(ii)) * lda + l0;
+    float* dst = a_pack + static_cast<int64_t>(ii);
+    for (int64_t l = 0; l < kc; ++l) {
+      dst[l * static_cast<int64_t>(vl)] = src[l];
+    }
+  }
+}
+
+inline void f32_pack_b(
+    bool transb,
+    int64_t nr,
+    int64_t kc,
+    const float* b,
+    int64_t ldb,
+    int64_t j0,
+    int64_t l0,
+    float* b_pack) {
+  if (!transb) {
+    for (int64_t l = 0; l < kc; ++l) {
+      for (int64_t jj = 0; jj < nr; ++jj) {
+        b_pack[l * nr + jj] = b[(j0 + jj) * ldb + (l0 + l)];
+      }
+    }
+  } else {
+    for (int64_t l = 0; l < kc; ++l) {
+      const float* src = b + (l0 + l) * ldb + j0;
+      float* dst = b_pack + l * nr;
+      for (int64_t jj = 0; jj < nr; ++jj) {
+        dst[jj] = src[jj];
+      }
+    }
+  }
+}
+
+inline void f32_store_col_m2(
+    float* dst,
+    vfloat32m2_t acc,
+    float alpha,
+    float beta,
+    size_t vl) {
+  vfloat32m2_t res = __riscv_vfmul_vf_f32m2(acc, alpha, vl);
+  if (beta != 0.0f) {
+    vfloat32m2_t old_c = __riscv_vle32_v_f32m2(dst, vl);
+    res = __riscv_vfmacc_vf_f32m2(res, beta, old_c, vl);
+  }
+  __riscv_vse32_v_f32m2(dst, res, vl);
+}
+
+inline void f32_panel_m2x8_rvv(
+    bool transa,
+    bool transb,
+    size_t vl,
+    int64_t k,
+    float alpha,
+    float beta,
+    const float* a,
+    int64_t lda,
+    int64_t i0,
+    const float* b,
+    int64_t ldb,
+    int64_t j0,
+    float* a_pack,
+    float* c,
+    int64_t ldc) {
+  vfloat32m2_t acc0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc1 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc2 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc3 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc4 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc5 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc6 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+  vfloat32m2_t acc7 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+
+  float b_pack[kGemmKc * kGemmNr];
+
+  for (int64_t l0 = 0; l0 < k; l0 += kGemmKc) {
+    const int64_t kc = (k - l0 < kGemmKc) ? (k - l0) : kGemmKc;
+    const float* ap = nullptr;
+    int64_t a_stride = 0;
+    if (!transa) {
+      ap = a + l0 * lda + i0;
+      a_stride = lda;
+    } else {
+      pack_a_trans_f32(vl, kc, a, lda, i0, l0, a_pack);
+      ap = a_pack;
+      a_stride = static_cast<int64_t>(vl);
+    }
+    f32_pack_b(transb, kGemmNr, kc, b, ldb, j0, l0, b_pack);
+
+    const float* bp = b_pack;
+    for (int64_t l = 0; l < kc; ++l) {
+      vfloat32m2_t va = __riscv_vle32_v_f32m2(ap, vl);
+      acc0 = __riscv_vfmacc_vf_f32m2(acc0, bp[0], va, vl);
+      acc1 = __riscv_vfmacc_vf_f32m2(acc1, bp[1], va, vl);
+      acc2 = __riscv_vfmacc_vf_f32m2(acc2, bp[2], va, vl);
+      acc3 = __riscv_vfmacc_vf_f32m2(acc3, bp[3], va, vl);
+      acc4 = __riscv_vfmacc_vf_f32m2(acc4, bp[4], va, vl);
+      acc5 = __riscv_vfmacc_vf_f32m2(acc5, bp[5], va, vl);
+      acc6 = __riscv_vfmacc_vf_f32m2(acc6, bp[6], va, vl);
+      acc7 = __riscv_vfmacc_vf_f32m2(acc7, bp[7], va, vl);
+      ap += a_stride;
+      bp += kGemmNr;
+    }
+  }
+
+  f32_store_col_m2(c + (j0 + 0) * ldc + i0, acc0, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 1) * ldc + i0, acc1, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 2) * ldc + i0, acc2, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 3) * ldc + i0, acc3, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 4) * ldc + i0, acc4, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 5) * ldc + i0, acc5, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 6) * ldc + i0, acc6, alpha, beta, vl);
+  f32_store_col_m2(c + (j0 + 7) * ldc + i0, acc7, alpha, beta, vl);
+}
+
+inline void f32_panel_m2_tail_rvv(
+    bool transa,
+    bool transb,
+    size_t vl,
+    int64_t nr,
+    int64_t k,
+    float alpha,
+    float beta,
+    const float* a,
+    int64_t lda,
+    int64_t i0,
+    const float* b,
+    int64_t ldb,
+    int64_t j0,
+    float* a_pack,
+    float* c,
+    int64_t ldc) {
+  float b_pack[kGemmKc];
+  for (int64_t jj = 0; jj < nr; ++jj) {
+    vfloat32m2_t acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+    for (int64_t l0 = 0; l0 < k; l0 += kGemmKc) {
+      const int64_t kc = (k - l0 < kGemmKc) ? (k - l0) : kGemmKc;
+      const float* ap = nullptr;
+      int64_t a_stride = 0;
+      if (!transa) {
+        ap = a + l0 * lda + i0;
+        a_stride = lda;
+      } else {
+        pack_a_trans_f32(vl, kc, a, lda, i0, l0, a_pack);
+        ap = a_pack;
+        a_stride = static_cast<int64_t>(vl);
+      }
+      f32_pack_b(transb, 1, kc, b, ldb, j0 + jj, l0, b_pack);
+      for (int64_t l = 0; l < kc; ++l) {
+        vfloat32m2_t va = __riscv_vle32_v_f32m2(ap, vl);
+        acc = __riscv_vfmacc_vf_f32m2(acc, b_pack[l], va, vl);
+        ap += a_stride;
+      }
+    }
+    f32_store_col_m2(c + (j0 + jj) * ldc + i0, acc, alpha, beta, vl);
+  }
+}
+
+// 4-row unrolled FP32 dot product for GEMV (n == 1, transa == Transpose)
+inline void f32_dot4_rvv(
+    const float* x,
+    const float* a0,
+    const float* a1,
+    const float* a2,
+    const float* a3,
+    int64_t len,
+    float out[4]) {
+  if (len <= 0) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    return;
+  }
+  const size_t vlmax = __riscv_vsetvlmax_e32m4();
+  vfloat32m4_t acc0 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+  vfloat32m4_t acc1 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+  vfloat32m4_t acc2 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+  vfloat32m4_t acc3 = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+  for (int64_t i = 0; i < len;) {
+    const size_t vl = __riscv_vsetvl_e32m4(len - i);
+    vfloat32m4_t vx = __riscv_vle32_v_f32m4(x + i, vl);
+    acc0 = __riscv_vfmacc_vv_f32m4_tu(acc0, vx, __riscv_vle32_v_f32m4(a0 + i, vl), vl);
+    acc1 = __riscv_vfmacc_vv_f32m4_tu(acc1, vx, __riscv_vle32_v_f32m4(a1 + i, vl), vl);
+    acc2 = __riscv_vfmacc_vv_f32m4_tu(acc2, vx, __riscv_vle32_v_f32m4(a2 + i, vl), vl);
+    acc3 = __riscv_vfmacc_vv_f32m4_tu(acc3, vx, __riscv_vle32_v_f32m4(a3 + i, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+  vfloat32m1_t vzero = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+  out[0] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc0, vzero, vlmax));
+  out[1] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc1, vzero, vlmax));
+  out[2] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc2, vzero, vlmax));
+  out[3] = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc3, vzero, vlmax));
+}
+
+inline float f32_dot_rvv(const float* a, const float* b, int64_t len) {
+  if (len <= 0) {
+    return 0.0f;
+  }
+  const size_t vlmax = __riscv_vsetvlmax_e32m4();
+  vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+  for (int64_t i = 0; i < len;) {
+    const size_t vl = __riscv_vsetvl_e32m4(len - i);
+    acc = __riscv_vfmacc_vv_f32m4_tu(
+        acc, __riscv_vle32_v_f32m4(a + i, vl), __riscv_vle32_v_f32m4(b + i, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+  vfloat32m1_t vzero = __riscv_vfmv_s_f_f32m1(0.0f, 1);
+  return __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(acc, vzero, vlmax));
+}
+
 } // namespace at::native::rvv_gemm
 
 #endif // defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
