@@ -13996,6 +13996,31 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
             ref_mv = torch.mv(a.float(), v.float()).to(dtype)
             self.assertEqual(out_mv, ref_mv, **tol_kwargs)
 
+    @onlyCPU
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_quantized_pack_mm_tails_cpu(self, device, dtype):
+        torch.manual_seed(17)
+        for m, n, k in [(1, 32, 64), (7, 48, 96), (19, 64, 128)]:
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            w_i8 = torch.randint(-128, 127, (n, k), device=device, dtype=torch.int8)
+            scales = torch.randn(n, device=device, dtype=dtype)
+            out_i8 = torch._weight_int8pack_mm(a, w_i8, scales)
+            ref_i8 = ((a.float() @ w_i8.float().t()) * scales.float()).to(dtype)
+            tol = {"rtol": 2e-2, "atol": 5e-2} if dtype != torch.float32 else {"rtol": 1e-3, "atol": 1e-3}
+            self.assertEqual(out_i8, ref_i8, **tol)
+
+            w_i4 = torch.randint(0, 16, (n, k), device=device, dtype=torch.int32)
+            packed = torch._convert_weight_to_int4pack_for_cpu(w_i4, 1)
+            qgroup = 32
+            sz = torch.randn(k // qgroup, n, 2, device=device, dtype=dtype)
+            out_i4 = torch._weight_int4pack_mm_for_cpu(a, packed, qgroup, sz)
+            w_dq = (w_i4.float() - 8.0).view(n, k // qgroup, qgroup)
+            sc = sz[:, :, 0].float().t().unsqueeze(-1)
+            zp = sz[:, :, 1].float().t().unsqueeze(-1)
+            w_ref = (w_dq * sc + zp).reshape(n, k)
+            ref_i4 = (a.float() @ w_ref.t()).to(dtype)
+            self.assertEqual(out_i4, ref_i4, **tol)
+
 
 _GROUPED_MM_CASES = [
     subtest(((16, 256), (32, 256), [64, 128, 192, 256], True), name="2d_2d_regular"),

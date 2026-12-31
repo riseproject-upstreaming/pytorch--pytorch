@@ -30,6 +30,11 @@
 #define RESTRICT __restrict__
 #endif
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvQuantGemmKernels.h>
+#endif
+
 namespace at::native {
 
 namespace {
@@ -477,6 +482,83 @@ inline void tinygemm_kernel(
     int BLOCK_K) {
   tinygemm_kernel_<BLOCK_M, BLOCK_N>(A, B, ScaleAndZeros, C, lda, ldb, ldc, K, BLOCK_K);
 }
+#elif !defined(C10_MOBILE) && defined(CPU_CAPABILITY_RVV)
+template <int BLOCK_M, int BLOCK_N>
+inline void tinygemm_kernel(
+    const float* RESTRICT A,
+    const uint8_t* RESTRICT B,
+    const float* RESTRICT ScaleAndZeros,
+    float* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K,
+    int BLOCK_K) {
+  rvv_quant::int4pack_mm_tile_f32_rvv(
+      BLOCK_M, BLOCK_N, A, B, ScaleAndZeros, C, lda, ldb, ldc, K, BLOCK_K);
+}
+
+template <int BLOCK_M, int BLOCK_N>
+inline void tinygemm_kernel(
+    const BFloat16* RESTRICT A,
+    const uint8_t* RESTRICT B,
+    const BFloat16* RESTRICT ScaleAndZeros,
+    BFloat16* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K,
+    int BLOCK_K) {
+  static_assert(sizeof(BFloat16) == sizeof(uint16_t));
+  rvv_quant::int4pack_mm_tile_bf16_rvv(
+      BLOCK_M, BLOCK_N,
+      reinterpret_cast<const uint16_t*>(A), B,
+      reinterpret_cast<const uint16_t*>(ScaleAndZeros),
+      reinterpret_cast<uint16_t*>(C),
+      lda, ldb, ldc, K, BLOCK_K);
+}
+
+template <int BLOCK_M, int BLOCK_N>
+inline void tinygemm_kernel(
+    const Half* RESTRICT A,
+    const uint8_t* RESTRICT B,
+    const Half* RESTRICT ScaleAndZeros,
+    Half* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K,
+    int BLOCK_K) {
+#if defined(HAVE_RVV_ZVFH)
+  if (at::cpu::is_riscv_zvfh_supported()) {
+    static_assert(sizeof(Half) == sizeof(uint16_t));
+    rvv_quant::int4pack_mm_tile_fp16_zvfh(
+        BLOCK_M, BLOCK_N,
+        reinterpret_cast<const uint16_t*>(A), B,
+        reinterpret_cast<const uint16_t*>(ScaleAndZeros),
+        reinterpret_cast<uint16_t*>(C),
+        lda, ldb, ldc, K, BLOCK_K);
+    return;
+  }
+#endif
+  constexpr int half = BLOCK_N / 2;
+  for (const auto m : c10::irange(BLOCK_M)) {
+    for (const auto n : c10::irange(BLOCK_N)) {
+      float c_val = 0;
+      for (const auto k : c10::irange(K)) {
+        int kb = k / BLOCK_K;
+        const auto scale = static_cast<float>(ScaleAndZeros[kb * ldc * 2 + n * 2]);
+        const auto zero = static_cast<float>(ScaleAndZeros[kb * ldc * 2 + n * 2 + 1]);
+        const auto a_val = static_cast<float>(A[m * lda + k]);
+        const uint8_t* b_row = B + k * ldb;
+        const int index = (n < half) ? (b_row[n] & 0x0F) : (b_row[n - half] >> 4);
+        float b_val = static_cast<float>(index - 8) * scale + zero;
+        c_val += a_val * b_val;
+      }
+      C[m * ldc + n] = c_val;
+    }
+  }
+}
 #else
 
 template<int BLOCK_N>
@@ -551,7 +633,7 @@ inline void tinygemm_kernel(
     }
   }
 }
-#endif // !defined(C10_MOBILE) && defined(__aarch64__)
+#endif // !defined(C10_MOBILE) && (defined(__aarch64__) || defined(CPU_CAPABILITY_RVV))
 
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \
@@ -610,7 +692,12 @@ inline void tinygemm_kernel(
 //
 //  Note: When N is 16, pack with 64-bit format
 //
-// 3 non-vectorized packed format:
+// 3. rvv packed format:
+//   For any nb_size (16, 32, 48, 64), split into low and high halves
+//   (half = nb_size / 2) so RVV can unpack with unit-stride contiguous loads:
+//     packed[k * half + d] = {a_{d+half} | a_d}
+//
+// 4. non-vectorized packed format:
 //   Do 64-bit unpacking at a time.
 //
 //   weight: {a0, a1, a2, a3, ..., a14, a15}
@@ -681,6 +768,16 @@ void weight_to_int4pack_kernel(
             uint8_t packed = ((uint8_t)val1 << 4) | ((uint8_t)val0);
             dst[k * nb_size / 2 + n / 2] = packed;
           }
+        }
+#elif !defined(C10_MOBILE) && defined(CPU_CAPABILITY_RVV)
+        const int half = nb_size / 2;
+        for (const auto d : c10::irange(half)) {
+          int32_t val0 = src[static_cast<int64_t>(d) * K + k];
+          int32_t val1 = src[static_cast<int64_t>(d + half) * K + k];
+
+          uint8_t packed = (static_cast<uint8_t>(val1 & 0x0F) << 4) |
+              static_cast<uint8_t>(val0 & 0x0F);
+          dst[static_cast<int64_t>(k) * half + d] = packed;
         }
 #else
         for (int n = 0; n < nb_size; n += 2) {

@@ -15,6 +15,9 @@
 
 #if defined(CPU_CAPABILITY_AVX2)
 #include <immintrin.h>
+#elif defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvQuantGemmKernels.h>
 #endif
 
 #if (defined(_WIN32) || defined(_WIN64))
@@ -310,6 +313,75 @@ inline void tinygemm_kernel(
     int K) {
   tinygemm_kernel_<BLOCK_M, BLOCK_N>(A, B, scales, C, lda, ldb, ldc, K);
 }
+#elif !defined(C10_MOBILE) && defined(CPU_CAPABILITY_RVV)
+
+template <int BLOCK_M, int BLOCK_N>
+inline void tinygemm_kernel(
+    const float* RESTRICT A,
+    const int8_t* RESTRICT B,
+    const float* RESTRICT scales,
+    float* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K) {
+  rvv_quant::int8pack_mm_tile_f32_rvv(BLOCK_M, BLOCK_N, A, B, scales, C, lda, ldb, ldc, K);
+}
+
+template <int BLOCK_M, int BLOCK_N>
+inline void tinygemm_kernel(
+    const BFloat16* RESTRICT A,
+    const int8_t* RESTRICT B,
+    const BFloat16* RESTRICT scales,
+    BFloat16* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K) {
+  static_assert(sizeof(BFloat16) == sizeof(uint16_t));
+  rvv_quant::int8pack_mm_tile_bf16_rvv(
+      BLOCK_M, BLOCK_N,
+      reinterpret_cast<const uint16_t*>(A), B,
+      reinterpret_cast<const uint16_t*>(scales),
+      reinterpret_cast<uint16_t*>(C),
+      lda, ldb, ldc, K);
+}
+
+template <int BLOCK_M, int BLOCK_N>
+inline void tinygemm_kernel(
+    const Half* RESTRICT A,
+    const int8_t* RESTRICT B,
+    const Half* RESTRICT scales,
+    Half* RESTRICT C,
+    int lda,
+    int ldb,
+    int ldc,
+    int K) {
+#if defined(HAVE_RVV_ZVFH)
+  if (at::cpu::is_riscv_zvfh_supported()) {
+    static_assert(sizeof(Half) == sizeof(uint16_t));
+    rvv_quant::int8pack_mm_tile_fp16_zvfh(
+        BLOCK_M, BLOCK_N,
+        reinterpret_cast<const uint16_t*>(A), B,
+        reinterpret_cast<const uint16_t*>(scales),
+        reinterpret_cast<uint16_t*>(C),
+        lda, ldb, ldc, K);
+    return;
+  }
+#endif
+  for (const auto m : c10::irange(BLOCK_M)) {
+    for (const auto n : c10::irange(BLOCK_N)) {
+      float c_val = 0;
+      float scale_val = static_cast<float>(scales[n]);
+      for (const auto k : c10::irange(K)) {
+        float a_val = static_cast<float>(A[m * lda + k]);
+        float b_val = static_cast<float>(B[n * ldb + k]);
+        c_val += a_val * (b_val * scale_val);
+      }
+      C[m * ldc + n] = c_val;
+    }
+  }
+}
 #else
 
 // non-vectorized version
@@ -337,7 +409,7 @@ inline void tinygemm_kernel(
     }
   }
 }
-#endif // !defined(C10_MOBILE) && defined(__aarch64__)
+#endif // !defined(C10_MOBILE) && (defined(__aarch64__) || defined(CPU_CAPABILITY_RVV))
 
 #define LAUNCH_TINYGEMM_KERNEL(MB_SIZE, NB_SIZE)                 \
   tinygemm_kernel<MB_SIZE, NB_SIZE>(                             \
@@ -453,7 +525,7 @@ C10_ALWAYS_INLINE uint32_t reduce_int_mm_accum(__m256i accum) {
   return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
 }
 
-C10_ALWAYS_INLINE int32_t int_mm_dot_avx2(
+C10_ALWAYS_INLINE int32_t int_mm_dot(
     const int8_t* a,
     const int8_t* b,
     int64_t k) {
@@ -471,7 +543,7 @@ C10_ALWAYS_INLINE int32_t int_mm_dot_avx2(
   return c10::bit_cast<int32_t>(value);
 }
 
-C10_ALWAYS_INLINE void int_mm_four_rows_avx2(
+C10_ALWAYS_INLINE void int_mm_four_rows(
     const int8_t* x0,
     const int8_t* y,
     int32_t* out,
@@ -505,10 +577,27 @@ C10_ALWAYS_INLINE void int_mm_four_rows_avx2(
   out[2 * ldc] = c10::bit_cast<int32_t>(v2);
   out[3 * ldc] = c10::bit_cast<int32_t>(v3);
 }
+#elif defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+C10_ALWAYS_INLINE int32_t int_mm_dot(
+    const int8_t* a,
+    const int8_t* b,
+    int64_t k) {
+  return rvv_quant::int_mm_dot_rvv(a, b, k);
+}
+
+C10_ALWAYS_INLINE void int_mm_four_rows(
+    const int8_t* x0,
+    const int8_t* y,
+    int32_t* out,
+    int64_t k,
+    int64_t lda,
+    int64_t ldc) {
+  rvv_quant::int_mm_four_rows_rvv(x0, y, out, k, lda, ldc);
+}
 #endif
 
 bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
-#if defined(CPU_CAPABILITY_AVX2)
+#if defined(CPU_CAPABILITY_AVX2) || (defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE))
   const auto* a_data = a.const_data_ptr<int8_t>();
   const auto* b_data = b.const_data_ptr<int8_t>();
   auto* c_data = out.data_ptr<int32_t>();
@@ -520,6 +609,7 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
   const int64_t full_groups = m / 4;
   const int64_t groups = full_groups + m % 4;
 
+#if defined(CPU_CAPABILITY_AVX2)
   if (m >= 32 && n >= 64 && k >= 256) {
     // Reuse a panel of B across up to eight row groups.
     constexpr int64_t group_tile = 8;
@@ -555,14 +645,14 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
                 if (group < full_groups) {
                   const int64_t row = 4 * group;
                   for (int64_t col = first_col; col < last_col; ++col) {
-                    int_mm_four_rows_avx2(
+                    int_mm_four_rows(
                         a_data + row * lda, b_data + col * ldb,
                         c_data + row * n + col, k, lda, n);
                   }
                 } else {
                   const int64_t row = 3 * full_groups + group;
                   for (int64_t col = first_col; col < last_col; ++col) {
-                    c_data[row * n + col] = int_mm_dot_avx2(
+                    c_data[row * n + col] = int_mm_dot(
                         a_data + row * lda, b_data + col * ldb, k);
                   }
                 }
@@ -572,6 +662,7 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
       return true;
     }
   }
+#endif
 
   at::parallel_for(0, groups * n, 1, [&](int64_t begin, int64_t end) {
     int64_t group = begin / n;
@@ -585,7 +676,7 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
         const auto* a_row = a_data + row * lda;
         auto* c_row = c_data + row * n;
         for (int64_t col = first_col; col < last_col; ++col) {
-          int_mm_four_rows_avx2(
+          int_mm_four_rows(
               a_row, b_data + col * ldb, c_row + col, k, lda, n);
         }
       } else {
@@ -593,7 +684,7 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
         const auto* a_row = a_data + row * lda;
         auto* c_row = c_data + row * n;
         for (int64_t col = first_col; col < last_col; ++col) {
-          c_row[col] = int_mm_dot_avx2(a_row, b_data + col * ldb, k);
+          c_row[col] = int_mm_dot(a_row, b_data + col * ldb, k);
         }
       }
       begin += span;
