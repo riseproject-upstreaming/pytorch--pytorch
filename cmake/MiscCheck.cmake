@@ -49,6 +49,14 @@ else()
   message(STATUS "Compiler does not support SVE extension. Will not build perfkernels.")
 endif()
 
+# ---[ Check if the compiler has RVV support.
+find_package(RVV)
+if(CXX_RVV_FOUND)
+  message(STATUS "Compiler supports RVV extension.")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64")
+  message(STATUS "Compiler does not support RVV extension.")
+endif()
+
 if(IOS AND (${IOS_ARCH} MATCHES "armv7*"))
   add_compile_options("-mfpu=neon-fp16")
   add_compile_options("SHELL:-arch ${IOS_ARCH}")

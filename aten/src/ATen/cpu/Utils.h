@@ -20,4 +20,10 @@ TORCH_API bool is_avx512_vnni_supported();
 // Enable the system to use AMX instructions.
 TORCH_API bool init_amx();
 
+// Detect if CPU supports RISC-V Vector (V) extension at runtime.
+TORCH_API bool is_riscv_v_supported();
+
+// Detect if CPU supports RISC-V Zvfh (vector half-precision FP) extension at runtime.
+TORCH_API bool is_riscv_zvfh_supported();
+
 } // namespace at::cpu
