@@ -11,6 +11,11 @@
 #include <ATen/TensorIteratorInternal.h>
 #include <ATen/Parallel.h>
 #include <ATen/cpu/vec/functional.h>
+
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvElementwiseKernels.h>
+#endif
 namespace at::native {
 inline namespace CPU_CAPABILITY {
 
@@ -291,7 +296,54 @@ void copy_kernel(TensorIterator& iter, bool /*non_blocking*/) {
 
   if (dtype == iter.dtype(1)) {
     copy_same_dtype(iter, requires_conj, requires_neg);
-  } else if (reduced_float_type_copy(requires_conj, iter)) {
+  }
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  else if (!requires_conj && !requires_neg && iter.has_contiguous_first_dim() &&
+           iter.ninputs() == 1 && iter.noutputs() == 1 &&
+           ((dtype == kFloat && (iter.dtype(1) == kBFloat16 || iter.dtype(1) == kChar
+#if defined(HAVE_RVV_ZVFH)
+             || (iter.dtype(1) == kHalf && at::cpu::is_riscv_zvfh_supported())
+#endif
+            )) ||
+            (iter.dtype(1) == kFloat && (dtype == kBFloat16 || dtype == kChar
+#if defined(HAVE_RVV_ZVFH)
+             || (dtype == kHalf && at::cpu::is_riscv_zvfh_supported())
+#endif
+            )))) {
+    const ScalarType src_dtype = iter.dtype(1);
+    iter.for_each([dtype, src_dtype](char** data, const int64_t* /*strides*/, int64_t size) {
+      if (dtype == kFloat && src_dtype == kBFloat16) {
+        rvv_ew::cvt_bf16_to_f32_rvv(
+            reinterpret_cast<float*>(data[0]),
+            reinterpret_cast<const uint16_t*>(data[1]), size);
+      } else if (dtype == kBFloat16 && src_dtype == kFloat) {
+        rvv_ew::cvt_f32_to_bf16_rvv(
+            reinterpret_cast<uint16_t*>(data[0]),
+            reinterpret_cast<const float*>(data[1]), size);
+      } else if (dtype == kFloat && src_dtype == kChar) {
+        rvv_ew::cvt_i8_to_f32_rvv(
+            reinterpret_cast<float*>(data[0]),
+            reinterpret_cast<const int8_t*>(data[1]), size);
+      } else if (dtype == kChar && src_dtype == kFloat) {
+        rvv_ew::cvt_f32_to_i8_rvv(
+            reinterpret_cast<int8_t*>(data[0]),
+            reinterpret_cast<const float*>(data[1]), size);
+      }
+#if defined(HAVE_RVV_ZVFH)
+      else if (dtype == kFloat && src_dtype == kHalf) {
+        rvv_ew::cvt_fp16_to_f32_zvfh(
+            reinterpret_cast<float*>(data[0]),
+            reinterpret_cast<const uint16_t*>(data[1]), size);
+      } else if (dtype == kHalf && src_dtype == kFloat) {
+        rvv_ew::cvt_f32_to_fp16_zvfh(
+            reinterpret_cast<uint16_t*>(data[0]),
+            reinterpret_cast<const float*>(data[1]), size);
+      }
+#endif
+    });
+  }
+#endif
+  else if (reduced_float_type_copy(requires_conj, iter)) {
     reduced_float_copy_kernel(iter, requires_neg);
   } else {
     _AT_DISPATCH_ALL_TYPES(dtype, "copy_", [&] {

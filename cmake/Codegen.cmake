@@ -462,6 +462,9 @@ if(INTERN_BUILD_ATEN_OPS)
   foreach(i RANGE ${NUM_CPU_CAPABILITY_NAMES})
     function(process_vec NAME)
       list(GET CPU_CAPABILITY_NAMES ${i} CPU_CAPABILITY)
+      if("${CPU_CAPABILITY}" STREQUAL "RVV" AND "${NAME}" STREQUAL "UfuncCPUKernel_add.cpp")
+        return()
+      endif()
       set(NEW_IMPL ${CMAKE_BINARY_DIR}/aten/src/ATen/${NAME}.${CPU_CAPABILITY}.cpp)
       # IMPL is absolute here; make it relative to NEW_IMPL's directory so the
       # generated #include is worktree-independent (ccache/re-cc friendly).
