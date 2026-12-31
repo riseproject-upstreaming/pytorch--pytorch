@@ -22,6 +22,12 @@
 
 #include <c10/core/Scalar.h>
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvElementwiseKernels.h>
+#include <ATen/native/cpu/RvvMathKernels.h>
+#endif
+
 namespace at::native {
 
 namespace {
@@ -154,6 +160,46 @@ void threshold_kernel(
     TensorIteratorBase& iter,
     const Scalar& threshold_scalar,
     const Scalar& value_scalar) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 3 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype && iter.dtype(2) == dtype) {
+    if (dtype == kFloat) {
+      float thresh = threshold_scalar.to<float>();
+      float val = value_scalar.to<float>();
+      iter.for_each([thresh, val](char** data, const int64_t*, int64_t n) {
+        rvv_ew::threshold_f32_rvv(
+            reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]),
+            reinterpret_cast<const float*>(data[2]), thresh, val, n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      float thresh = threshold_scalar.to<float>();
+      float val = static_cast<float>(value_scalar.to<at::BFloat16>());
+      iter.for_each([thresh, val](char** data, const int64_t*, int64_t n) {
+        rvv_ew::threshold_bf16_rvv(
+            reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]),
+            reinterpret_cast<const uint16_t*>(data[2]), thresh, val, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      float thresh = threshold_scalar.to<float>();
+      float val = static_cast<float>(value_scalar.to<at::Half>());
+      iter.for_each([thresh, val](char** data, const int64_t*, int64_t n) {
+        rvv_ew::threshold_fp16_zvfh(
+            reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]),
+            reinterpret_cast<const uint16_t*>(data[2]), thresh, val, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "threshold_cpu", [&]() {
       using Vec = Vectorized<float>;
@@ -287,6 +333,50 @@ void elu_backward_kernel(TensorIteratorBase& it, const Scalar& alpha, const Scal
 // y = 0.5x * (1 + tanh(sqrt(2/Pi) * (x + 0.044715x^3)))
 // and the fast tanh impl from Eigen.
 void GeluKernelImpl(TensorIteratorBase& it, GeluType approximate) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = it.common_dtype();
+  if (it.is_contiguous() && it.ntensors() == 2 &&
+      it.dtype(0) == dtype && it.dtype(1) == dtype) {
+    auto dispatch_gelu = [&](auto op_tag) {
+      constexpr rvv_math::MathOp Op = decltype(op_tag)::value;
+      if (dtype == kFloat) {
+        it.for_each([](char** data, const int64_t*, int64_t n) {
+          rvv_math::unary_math_f32_rvv<Op>(
+              reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), n);
+        }, 2048);
+        it.cast_outputs();
+        return true;
+      } else if (dtype == kBFloat16) {
+        it.for_each([](char** data, const int64_t*, int64_t n) {
+          rvv_math::unary_math_bf16_rvv<Op>(
+              reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+        }, 2048);
+        it.cast_outputs();
+        return true;
+      }
+#if defined(HAVE_RVV_ZVFH)
+      else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+        it.for_each([](char** data, const int64_t*, int64_t n) {
+          rvv_math::unary_math_fp16_zvfh<Op>(
+              reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+        }, 2048);
+        it.cast_outputs();
+        return true;
+      }
+#endif
+      return false;
+    };
+    if (approximate == GeluType::Tanh) {
+      if (dispatch_gelu(std::integral_constant<rvv_math::MathOp, rvv_math::MathOp::GeluTanh>{})) {
+        return;
+      }
+    } else {
+      if (dispatch_gelu(std::integral_constant<rvv_math::MathOp, rvv_math::MathOp::GeluErf>{})) {
+        return;
+      }
+    }
+  }
+#endif
   auto grain_size = at::internal::GRAIN_SIZE;
   // Numbers based on benchmarking.
   // Benchmark: benchmarks/operator_benchmarks/pt/gelu_test.py
@@ -513,6 +603,34 @@ void GeluBackwardKernelImpl(TensorIteratorBase& it, GeluType approximate) {
 }
 
 void hardsigmoid_kernel(TensorIteratorBase& iter) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_ew::hardsigmoid_f32_rvv(reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_ew::hardsigmoid_bf16_rvv(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_ew::hardsigmoid_fp16_zvfh(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "hardsigmoid_cpu", [&]() {
     const float zero(0.0f);
@@ -723,6 +841,34 @@ void hardtanh_backward_kernel(TensorIterator& iter, const Scalar& min, const Sca
 }
 
 void hardswish_kernel(TensorIterator& iter) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_ew::hardswish_f32_rvv(reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_ew::hardswish_bf16_rvv(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_ew::hardswish_fp16_zvfh(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "hardswish_cpu", [&]() {
     const float zero(0.0f);
@@ -861,6 +1007,37 @@ void hardswish_backward_kernel(TensorIterator& iter) {
 }
 
 void leaky_relu_kernel(TensorIteratorBase& iter, const Scalar& negval_) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      float negval = negval_.to<float>();
+      iter.for_each([negval](char** data, const int64_t*, int64_t n) {
+        rvv_ew::leaky_relu_f32_rvv(reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), negval, n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      float negval = negval_.to<float>();
+      iter.for_each([negval](char** data, const int64_t*, int64_t n) {
+        rvv_ew::leaky_relu_bf16_rvv(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), negval, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      float negval = negval_.to<float>();
+      iter.for_each([negval](char** data, const int64_t*, int64_t n) {
+        rvv_ew::leaky_relu_fp16_zvfh(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), negval, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "leaky_relu_cpu", [&]() {
     auto zero_vec = Vectorized<float>((float)(0));
@@ -1122,6 +1299,37 @@ void glu_backward_kernel(TensorIterator& iter) {
 }
 
 void silu_kernel(TensorIteratorBase& iter) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_math::unary_math_f32_rvv<rvv_math::MathOp::SiLU>(
+            reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), n);
+      }, 2048);
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_math::unary_math_bf16_rvv<rvv_math::MathOp::SiLU>(
+            reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+      }, 2048);
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      iter.for_each([](char** data, const int64_t*, int64_t n) {
+        rvv_math::unary_math_fp16_zvfh<rvv_math::MathOp::SiLU>(
+            reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+      }, 2048);
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   if (at::isReducedFloatingType(iter.dtype())) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "silu_cpu", [&]() {
       const Vectorized<float> kOneVec(1.0f);

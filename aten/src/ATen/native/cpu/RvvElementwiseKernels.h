@@ -264,6 +264,253 @@ inline void cvt_fp16_to_f32_zvfh(float* dst, const uint16_t* src, int64_t n) {
 }
 #endif
 
+// ---------------- 3c. ReLU-family activations (NaN-preserving) ----------------
+
+inline vfloat32m4_t threshold_f32m4(vfloat32m4_t x, vfloat32m4_t other, float thresh, float val, size_t vl) {
+  vbool8_t m = __riscv_vmfle_vf_f32m4_b8(x, thresh, vl);
+  return __riscv_vfmerge_vfm_f32m4(other, val, m, vl);
+}
+
+inline vfloat32m4_t leaky_relu_f32m4(vfloat32m4_t x, float negval, size_t vl) {
+  vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(x, 0.0f, vl);
+  return __riscv_vmerge_vvm_f32m4(__riscv_vfmul_vf_f32m4(x, negval, vl), x, pos, vl);
+}
+
+inline vfloat32m4_t clamp_f32m4(vfloat32m4_t x, float lo, float hi, size_t vl) {
+  // Use comparison + merge so NaN is preserved (unlike vfmin/vfmax).
+  vbool8_t lt = __riscv_vmflt_vf_f32m4_b8(x, lo, vl);
+  x = __riscv_vfmerge_vfm_f32m4(x, lo, lt, vl);
+  vbool8_t gt = __riscv_vmfgt_vf_f32m4_b8(x, hi, vl);
+  return __riscv_vfmerge_vfm_f32m4(x, hi, gt, vl);
+}
+
+inline vfloat32m4_t clamp_min_f32m4(vfloat32m4_t x, float lo, size_t vl) {
+  vbool8_t lt = __riscv_vmflt_vf_f32m4_b8(x, lo, vl);
+  return __riscv_vfmerge_vfm_f32m4(x, lo, lt, vl);
+}
+
+inline vfloat32m4_t clamp_max_f32m4(vfloat32m4_t x, float hi, size_t vl) {
+  vbool8_t gt = __riscv_vmfgt_vf_f32m4_b8(x, hi, vl);
+  return __riscv_vfmerge_vfm_f32m4(x, hi, gt, vl);
+}
+
+inline vfloat32m4_t hardswish_f32m4(vfloat32m4_t x, size_t vl) {
+  // Match generic Activation.cpp: x * clamp(x + 3, 0, 6) / 6 (gives NaN for -inf, +inf for +inf).
+  vfloat32m4_t clamped = clamp_f32m4(__riscv_vfadd_vf_f32m4(x, 3.0f, vl), 0.0f, 6.0f, vl);
+  return __riscv_vfmul_vf_f32m4(__riscv_vfmul_vv_f32m4(x, clamped, vl), 1.0f / 6.0f, vl);
+}
+
+inline vfloat32m4_t hardsigmoid_f32m4(vfloat32m4_t x, size_t vl) {
+  vfloat32m4_t y = clamp_f32m4(__riscv_vfadd_vf_f32m4(x, 3.0f, vl), 0.0f, 6.0f, vl);
+  return __riscv_vfmul_vf_f32m4(y, 1.0f / 6.0f, vl);
+}
+
+inline void threshold_f32_rvv(float* out, const float* x, const float* other, float thresh, float val, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, threshold_f32m4(__riscv_vle32_v_f32m4(x + i, vl), __riscv_vle32_v_f32m4(other + i, vl), thresh, val, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void threshold_bf16_rvv(uint16_t* out, const uint16_t* x, const uint16_t* other, float thresh, float val, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, threshold_f32m4(load_bf16_f32m4(x + i, vl), load_bf16_f32m4(other + i, vl), thresh, val, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void leaky_relu_f32_rvv(float* out, const float* x, float negval, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, leaky_relu_f32m4(__riscv_vle32_v_f32m4(x + i, vl), negval, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void leaky_relu_bf16_rvv(uint16_t* out, const uint16_t* x, float negval, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, leaky_relu_f32m4(load_bf16_f32m4(x + i, vl), negval, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void clamp_f32_rvv(float* out, const float* x, float lo, float hi, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, clamp_f32m4(__riscv_vle32_v_f32m4(x + i, vl), lo, hi, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void clamp_bf16_rvv(uint16_t* out, const uint16_t* x, float lo, float hi, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, clamp_f32m4(load_bf16_f32m4(x + i, vl), lo, hi, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void clamp_min_f32_rvv(float* out, const float* x, float lo, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, clamp_min_f32m4(__riscv_vle32_v_f32m4(x + i, vl), lo, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void clamp_min_bf16_rvv(uint16_t* out, const uint16_t* x, float lo, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, clamp_min_f32m4(load_bf16_f32m4(x + i, vl), lo, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void clamp_max_f32_rvv(float* out, const float* x, float hi, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, clamp_max_f32m4(__riscv_vle32_v_f32m4(x + i, vl), hi, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void clamp_max_bf16_rvv(uint16_t* out, const uint16_t* x, float hi, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, clamp_max_f32m4(load_bf16_f32m4(x + i, vl), hi, vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void hardswish_f32_rvv(float* out, const float* x, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, hardswish_f32m4(__riscv_vle32_v_f32m4(x + i, vl), vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void hardswish_bf16_rvv(uint16_t* out, const uint16_t* x, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, hardswish_f32m4(load_bf16_f32m4(x + i, vl), vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void hardsigmoid_f32_rvv(float* out, const float* x, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    __riscv_vse32_v_f32m4(out + i, hardsigmoid_f32m4(__riscv_vle32_v_f32m4(x + i, vl), vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+inline void hardsigmoid_bf16_rvv(uint16_t* out, const uint16_t* x, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    store_f32m4_bf16(out + i, hardsigmoid_f32m4(load_bf16_f32m4(x + i, vl), vl), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+#if defined(HAVE_RVV_ZVFH)
+__attribute__((target("arch=+zvfh")))
+inline void threshold_fp16_zvfh(uint16_t* out, const uint16_t* x, const uint16_t* other, float thresh, float val, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vfloat32m4_t vo = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(other + i, vl)), vl);
+    vbool8_t m = __riscv_vmfle_vf_f32m4_b8(vx, thresh, vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmerge_vfm_f32m4(vo, val, m, vl), vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+__attribute__((target("arch=+zvfh")))
+inline void leaky_relu_fp16_zvfh(uint16_t* out, const uint16_t* x, float negval, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vbool8_t pos = __riscv_vmfgt_vf_f32m4_b8(vx, 0.0f, vl);
+    vfloat32m4_t res = __riscv_vmerge_vvm_f32m4(__riscv_vfmul_vf_f32m4(vx, negval, vl), vx, pos, vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(res, vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+__attribute__((target("arch=+zvfh")))
+inline void clamp_fp16_zvfh(uint16_t* out, const uint16_t* x, float lo, float hi, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vx = __riscv_vfmerge_vfm_f32m4(vx, lo, __riscv_vmflt_vf_f32m4_b8(vx, lo, vl), vl);
+    vx = __riscv_vfmerge_vfm_f32m4(vx, hi, __riscv_vmfgt_vf_f32m4_b8(vx, hi, vl), vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(vx, vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+__attribute__((target("arch=+zvfh")))
+inline void clamp_min_fp16_zvfh(uint16_t* out, const uint16_t* x, float lo, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vx = __riscv_vfmerge_vfm_f32m4(vx, lo, __riscv_vmflt_vf_f32m4_b8(vx, lo, vl), vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(vx, vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+__attribute__((target("arch=+zvfh")))
+inline void clamp_max_fp16_zvfh(uint16_t* out, const uint16_t* x, float hi, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vx = __riscv_vfmerge_vfm_f32m4(vx, hi, __riscv_vmfgt_vf_f32m4_b8(vx, hi, vl), vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(vx, vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+__attribute__((target("arch=+zvfh")))
+inline void hardswish_fp16_zvfh(uint16_t* out, const uint16_t* x, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vfloat32m4_t y = __riscv_vfadd_vf_f32m4(vx, 3.0f, vl);
+    y = __riscv_vfmerge_vfm_f32m4(y, 0.0f, __riscv_vmflt_vf_f32m4_b8(y, 0.0f, vl), vl);
+    y = __riscv_vfmerge_vfm_f32m4(y, 6.0f, __riscv_vmfgt_vf_f32m4_b8(y, 6.0f, vl), vl);
+    vfloat32m4_t res = __riscv_vfmul_vf_f32m4(__riscv_vfmul_vv_f32m4(vx, y, vl), 1.0f / 6.0f, vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(res, vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+
+__attribute__((target("arch=+zvfh")))
+inline void hardsigmoid_fp16_zvfh(uint16_t* out, const uint16_t* x, int64_t n) {
+  for (int64_t i = 0; i < n;) {
+    const size_t vl = __riscv_vsetvl_e32m4(n - i);
+    vfloat32m4_t vx = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(__riscv_vle16_v_u16m2(x + i, vl)), vl);
+    vfloat32m4_t y = __riscv_vfadd_vf_f32m4(vx, 3.0f, vl);
+    y = __riscv_vfmerge_vfm_f32m4(y, 0.0f, __riscv_vmflt_vf_f32m4_b8(y, 0.0f, vl), vl);
+    y = __riscv_vfmerge_vfm_f32m4(y, 6.0f, __riscv_vmfgt_vf_f32m4_b8(y, 6.0f, vl), vl);
+    vfloat16m2_t o16 = __riscv_vfncvt_f_f_w_f16m2(__riscv_vfmul_vf_f32m4(y, 1.0f / 6.0f, vl), vl);
+    __riscv_vse16_v_u16m2(out + i, __riscv_vreinterpret_v_f16m2_u16m2(o16), vl);
+    i += static_cast<int64_t>(vl);
+  }
+}
+#endif
+
 } // namespace at::native::rvv_ew
 
 #endif // defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000

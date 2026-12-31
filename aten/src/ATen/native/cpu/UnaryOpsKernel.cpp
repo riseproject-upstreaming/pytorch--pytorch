@@ -27,13 +27,62 @@
 #include <mkl.h>
 #endif
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvMathKernels.h>
+#endif
+
 namespace at::native {
 
 inline namespace CPU_CAPABILITY {
 
 using namespace vec;
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+template <rvv_math::MathOp Op>
+static bool try_rvv_unary_math_kernel(TensorIteratorBase& iter) {
+  if (!iter.is_contiguous() || iter.ntensors() != 2) {
+    return false;
+  }
+  const auto dtype = iter.common_dtype();
+  if (iter.dtype(0) != dtype || iter.dtype(1) != dtype) {
+    return false;
+  }
+  if (dtype == kFloat) {
+    iter.for_each([](char** data, const int64_t*, int64_t n) {
+      rvv_math::unary_math_f32_rvv<Op>(
+          reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), n);
+    }, 2048);
+    iter.cast_outputs();
+    return true;
+  } else if (dtype == kBFloat16) {
+    iter.for_each([](char** data, const int64_t*, int64_t n) {
+      rvv_math::unary_math_bf16_rvv<Op>(
+          reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+    }, 2048);
+    iter.cast_outputs();
+    return true;
+  }
+#if defined(HAVE_RVV_ZVFH)
+  else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+    iter.for_each([](char** data, const int64_t*, int64_t n) {
+      rvv_math::unary_math_fp16_zvfh<Op>(
+          reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), n);
+    }, 2048);
+    iter.cast_outputs();
+    return true;
+  }
+#endif
+  return false;
+}
+#endif
+
 static void sigmoid_kernel(TensorIteratorBase& iter) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  if (try_rvv_unary_math_kernel<rvv_math::MathOp::Sigmoid>(iter)) {
+    return;
+  }
+#endif
   const auto dtype = iter.common_dtype();
   if (at::isReducedFloatingType(dtype)) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(dtype, "sigmoid_cpu_reduced_float", [&]() {
@@ -915,16 +964,57 @@ REGISTER_DISPATCH(special_modified_bessel_i1_stub, &CPU_CAPABILITY::modified_bes
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(acos)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(asin)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(atan)
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+inline namespace CPU_CAPABILITY {
+static void erf_kernel(TensorIteratorBase& iter) {
+  if (try_rvv_unary_math_kernel<rvv_math::MathOp::Erf>(iter)) {
+    return;
+  }
+  TORCH_INTERNAL_ASSERT(iter.ntensors() == 2);
+  AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "erf_vml_cpu", [&]() {
+    constexpr int64_t grain_size = 2048;
+    iter.for_each(IMPLEMENT_ITERATOR_LAMBDA(erf), grain_size);
+  });
+  iter.cast_outputs();
+}
+static void exp_kernel(TensorIteratorBase& iter) {
+  if (try_rvv_unary_math_kernel<rvv_math::MathOp::Exp>(iter)) {
+    return;
+  }
+  TORCH_INTERNAL_ASSERT(iter.ntensors() == 2);
+  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "exp_vml_cpu", [&]() {
+    constexpr int64_t grain_size = 2048;
+    iter.for_each(IMPLEMENT_ITERATOR_LAMBDA(exp), grain_size);
+  });
+  iter.cast_outputs();
+}
+static void tanh_kernel(TensorIteratorBase& iter) {
+  if (try_rvv_unary_math_kernel<rvv_math::MathOp::Tanh>(iter)) {
+    return;
+  }
+  TORCH_INTERNAL_ASSERT(iter.ntensors() == 2);
+  AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "tanh_vml_cpu", [&]() {
+    constexpr int64_t grain_size = 2048;
+    iter.for_each(IMPLEMENT_ITERATOR_LAMBDA(tanh), grain_size);
+  });
+  iter.cast_outputs();
+}
+}
+ALSO_REGISTER_RVV_DISPATCH(erf_stub, &CPU_CAPABILITY::erf_kernel)
+ALSO_REGISTER_RVV_DISPATCH(exp_stub, &CPU_CAPABILITY::exp_kernel)
+ALSO_REGISTER_RVV_DISPATCH(tanh_stub, &CPU_CAPABILITY::tanh_kernel)
+#else
 IMPLEMENT_FLOAT_KERNEL_WITH_AVX512(erf)
+STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(exp)
+STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(tanh)
+#endif
 IMPLEMENT_FLOAT_KERNEL_WITH_AVX512(erfc)
 IMPLEMENT_FLOAT_KERNEL_WITH_AVX512(erfinv)
-STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(exp)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(expm1)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(log)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(log10)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(log1p)
 STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(log2)
-STATIC_IMPLEMENT_COMPLEX_KERNEL_WITH_AVX512(tanh)
 IMPLEMENT_FLOAT_KERNEL_WITH_AVX512(lgamma)
 
 } // namespace at::native
