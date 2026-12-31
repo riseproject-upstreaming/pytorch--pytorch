@@ -14,6 +14,10 @@
 #include <sys/auxv.h>
 #endif
 
+#ifdef HAVE_RVV_CPU_DEFINITION
+#include <ATen/cpu/Utils.h>
+#endif
+
 namespace at::native {
 
 #ifdef HAVE_ZVECTOR_CPU_DEFINITION
@@ -62,6 +66,14 @@ static CPUCapability compute_cpu_capability() {
         return CPUCapability::DEFAULT;
       }
     }
+#elif defined(HAVE_RVV_CPU_DEFINITION)
+    if (envar == "rvv") {
+      if (at::cpu::is_riscv_v_supported()) {
+        return CPUCapability::RVV;
+      }
+      TORCH_WARN("RVV capability not available on hardware. Falling back to DEFAULT");
+      return CPUCapability::DEFAULT;
+    }
 #else
 #ifdef HAVE_AVX512_CPU_DEFINITION
     if (envar == "avx512") {
@@ -80,7 +92,7 @@ static CPUCapability compute_cpu_capability() {
     TORCH_WARN("ignoring invalid value for ATEN_CPU_CAPABILITY: ", envar.value());
   }
 
-#if !defined(__powerpc__) && !defined(__s390x__) && !defined(HAVE_SVE_CPU_DEFINITION)
+#if !defined(__powerpc__) && !defined(__s390x__) && !defined(HAVE_SVE_CPU_DEFINITION) && !defined(HAVE_RVV_CPU_DEFINITION)
   if (cpuinfo_initialize()) {
 #if defined(HAVE_AVX512_CPU_DEFINITION)
     // GCC supports some AVX512 intrinsics such as _mm512_set_epi16 only in
@@ -116,6 +128,11 @@ static CPUCapability compute_cpu_capability() {
       return CPUCapability::SVE128;
   }
 #endif
+#if defined(__linux__) && defined(HAVE_RVV_CPU_DEFINITION)
+  if (at::cpu::is_riscv_v_supported()) {
+    return CPUCapability::RVV;
+  }
+#endif
 #ifdef HAVE_VSX_CPU_DEFINITION
   return CPUCapability::VSX;
 #else
@@ -146,6 +163,9 @@ DispatchResult DispatchStubImpl::try_get_call_ptr(
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
   , void *SVE256
+#endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+  , void *RVV
 #endif
 ) {
   constexpr auto supported_devices = std::to_array<c10::DeviceType>(
@@ -185,6 +205,9 @@ DispatchResult DispatchStubImpl::try_get_call_ptr(
 #ifdef HAVE_SVE_CPU_DEFINITION
           , SVE128
           , SVE256
+#endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+          , RVV
 #endif
         );
         if (!std::holds_alternative<ErrorType>(result)) {
@@ -241,6 +264,9 @@ void* DispatchStubImpl::get_call_ptr(
   , void *SVE128
   , void *SVE256
 #endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+  , void *RVV
+#endif
 ) {
 
   auto result = try_get_call_ptr(
@@ -267,6 +293,10 @@ void* DispatchStubImpl::get_call_ptr(
       SVE128
       ,
       SVE256
+#endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+      ,
+      RVV
 #endif
   );
   if (std::holds_alternative<ErrorType>(result)) {
@@ -301,6 +331,9 @@ DispatchResult DispatchStubImpl::try_choose_cpu_impl(
 #ifdef HAVE_SVE_CPU_DEFINITION
     , void *SVE128
     , void *SVE256
+#endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+    , void *RVV
 #endif
   ){
 
@@ -348,6 +381,14 @@ DispatchResult DispatchStubImpl::try_choose_cpu_impl(
     return DispatchResult(SVE256);
   }
 #endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+  if (capability == static_cast<int>(CPUCapability::RVV)) {
+    if (!RVV) [[unlikely]] {
+      return DEFAULT != nullptr ? DispatchResult(DEFAULT) : ErrorType::MissingDeviceKernel;
+    }
+    return DispatchResult(RVV);
+  }
+#endif
   return DEFAULT != nullptr ? DispatchResult(DEFAULT) : ErrorType::MissingDeviceKernel;
 }
 
@@ -368,6 +409,9 @@ void* DispatchStubImpl::choose_cpu_impl(
 #ifdef HAVE_SVE_CPU_DEFINITION
   , void *SVE128
   , void *SVE256
+#endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+  , void *RVV
 #endif
 ) {
   auto capability = static_cast<int>(get_cpu_capability());
@@ -418,6 +462,15 @@ void* DispatchStubImpl::choose_cpu_impl(
       return DEFAULT;
     }
     return SVE256;
+  }
+#endif
+#ifdef HAVE_RVV_CPU_DEFINITION
+  if (capability == static_cast<int>(CPUCapability::RVV)) {
+    if (!RVV) [[unlikely]] {
+      TORCH_INTERNAL_ASSERT(DEFAULT, "DispatchStub: missing default kernel");
+      return DEFAULT;
+    }
+    return RVV;
   }
 #endif
   TORCH_INTERNAL_ASSERT(DEFAULT, "DispatchStub: missing default kernel");

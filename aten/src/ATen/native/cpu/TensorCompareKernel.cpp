@@ -21,6 +21,11 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/cpu/Loops.h>
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvElementwiseKernels.h>
+#endif
+
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #else
@@ -389,6 +394,39 @@ void clamp_kernel_impl(TensorIteratorBase& iter) {
 }
 
 void clamp_scalar_kernel_impl(TensorIteratorBase& iter, const Scalar& min_, const Scalar& max_) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      float lo = min_.to<float>(), hi = max_.to<float>();
+      iter.for_each([lo, hi](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_f32_rvv(reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), lo, hi, n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      float lo = static_cast<float>(min_.to<at::BFloat16>());
+      float hi = static_cast<float>(max_.to<at::BFloat16>());
+      iter.for_each([lo, hi](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_bf16_rvv(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), lo, hi, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      float lo = static_cast<float>(min_.to<at::Half>());
+      float hi = static_cast<float>(max_.to<at::Half>());
+      iter.for_each([lo, hi](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_fp16_zvfh(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), lo, hi, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   AT_DISPATCH_V2(iter.common_dtype(), "clamp_scalar_cpu", AT_WRAP([&]() {
     const auto min = min_.to<scalar_t>();
     const auto max = max_.to<scalar_t>();
@@ -411,6 +449,37 @@ void clamp_scalar_kernel_impl(TensorIteratorBase& iter, const Scalar& min_, cons
 }
 
 void clamp_max_scalar_kernel_impl(TensorIteratorBase& iter, Scalar max_) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      float hi = max_.to<float>();
+      iter.for_each([hi](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_max_f32_rvv(reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), hi, n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      float hi = static_cast<float>(max_.to<at::BFloat16>());
+      iter.for_each([hi](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_max_bf16_rvv(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), hi, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      float hi = static_cast<float>(max_.to<at::Half>());
+      iter.for_each([hi](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_max_fp16_zvfh(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), hi, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   AT_DISPATCH_V2(iter.common_dtype(), "clamp_max_scalar_cpu", AT_WRAP([&]() {
     const auto max = max_.to<scalar_t>();
     const auto clamp_max_op = [=](scalar_t a) -> scalar_t {
@@ -430,6 +499,37 @@ void clamp_max_scalar_kernel_impl(TensorIteratorBase& iter, Scalar max_) {
 }
 
 void clamp_min_scalar_kernel_impl(TensorIteratorBase& iter, Scalar min_) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const auto dtype = iter.common_dtype();
+  if (iter.is_contiguous() && iter.ntensors() == 2 &&
+      iter.dtype(0) == dtype && iter.dtype(1) == dtype) {
+    if (dtype == kFloat) {
+      float lo = min_.to<float>();
+      iter.for_each([lo](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_min_f32_rvv(reinterpret_cast<float*>(data[0]), reinterpret_cast<const float*>(data[1]), lo, n);
+      });
+      iter.cast_outputs();
+      return;
+    } else if (dtype == kBFloat16) {
+      float lo = static_cast<float>(min_.to<at::BFloat16>());
+      iter.for_each([lo](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_min_bf16_rvv(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), lo, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+      float lo = static_cast<float>(min_.to<at::Half>());
+      iter.for_each([lo](char** data, const int64_t*, int64_t n) {
+        rvv_ew::clamp_min_fp16_zvfh(reinterpret_cast<uint16_t*>(data[0]), reinterpret_cast<const uint16_t*>(data[1]), lo, n);
+      });
+      iter.cast_outputs();
+      return;
+    }
+#endif
+  }
+#endif
   AT_DISPATCH_V2(iter.common_dtype(), "clamp_min_scalar_cpu", AT_WRAP([&]() {
     const auto min = min_.to<scalar_t>();
     const auto clamp_min_op = [=](scalar_t a) -> scalar_t {

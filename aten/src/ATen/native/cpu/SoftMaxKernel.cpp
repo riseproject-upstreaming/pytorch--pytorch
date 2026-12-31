@@ -18,6 +18,11 @@
 #include <ATen/cpu/vec/vec.h>
 #include <c10/util/irange.h>
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvMathKernels.h>
+#endif
+
 // [Note AVX-SSE transitions] In general we avoid calls into cmath for code
 // compiled with AVX/AVX2 This is because of SSE-AVX transitions and a bug in
 // Glibc2.23 See https://bugs.launchpad.net/ubuntu/+source/glibc/+bug/1663280
@@ -968,9 +973,59 @@ struct vec_host_softmax_backward {
   }
 };
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+template <bool LogSoftMax>
+bool try_rvv_softmax_lastdim(const Tensor& result, const Tensor& self) {
+  if (!self.is_contiguous() || !result.is_contiguous() ||
+      self.scalar_type() != result.scalar_type()) {
+    return false;
+  }
+  const auto dtype = self.scalar_type();
+  if (dtype != kFloat && dtype != kBFloat16
+#if defined(HAVE_RVV_ZVFH)
+      && !(dtype == kHalf && at::cpu::is_riscv_zvfh_supported())
+#endif
+  ) {
+    return false;
+  }
+  const int64_t dim_size = self.dim() == 0 ? 1 : self.size(-1);
+  if (dim_size == 0) {
+    return true;
+  }
+  const int64_t outer_size = self.numel() / dim_size;
+  const int64_t grain = std::max<int64_t>(1, 32768 / dim_size);
+  at::parallel_for(0, outer_size, grain, [&](int64_t begin, int64_t end) {
+    for (const auto r : c10::irange(begin, end)) {
+      if (dtype == kFloat) {
+        rvv_math::softmax_row_f32_rvv<LogSoftMax>(
+            result.data_ptr<float>() + r * dim_size,
+            self.const_data_ptr<float>() + r * dim_size, dim_size);
+      } else if (dtype == kBFloat16) {
+        rvv_math::softmax_row_bf16_rvv<LogSoftMax>(
+            reinterpret_cast<uint16_t*>(result.data_ptr<at::BFloat16>()) + r * dim_size,
+            reinterpret_cast<const uint16_t*>(self.const_data_ptr<at::BFloat16>()) + r * dim_size, dim_size);
+      }
+#if defined(HAVE_RVV_ZVFH)
+      else if (dtype == kHalf) {
+        rvv_math::softmax_row_fp16_zvfh<LogSoftMax>(
+            reinterpret_cast<uint16_t*>(result.data_ptr<at::Half>()) + r * dim_size,
+            reinterpret_cast<const uint16_t*>(self.const_data_ptr<at::Half>()) + r * dim_size, dim_size);
+      }
+#endif
+    }
+  });
+  return true;
+}
+#endif
+
 void softmax_lastdim_kernel_impl(
     const Tensor& result,
     const Tensor& self) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  if (try_rvv_softmax_lastdim<false>(result, self)) {
+    return;
+  }
+#endif
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::BFloat16, at::ScalarType::Half, self.scalar_type(),
       "softmax_lastdim_kernel_impl",
@@ -986,6 +1041,11 @@ void softmax_kernel_impl(const Tensor& result, const Tensor& self, int64_t dim) 
 void log_softmax_lastdim_kernel_impl(
     const Tensor& result,
     const Tensor& self) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  if (try_rvv_softmax_lastdim<true>(result, self)) {
+    return;
+  }
+#endif
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::BFloat16, at::ScalarType::Half, self.scalar_type(),
       "log_softmax_lastdim_kernel_impl",

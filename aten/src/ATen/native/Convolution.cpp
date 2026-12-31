@@ -7,6 +7,7 @@
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/ConvolutionMM3d.h>
 #include <ATen/native/ConvUtils.h>
+#include <ATen/native/DispatchStub.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/cpu/DepthwiseConvKernel.h>
 #include <ATen/native/utils/ParamUtils.h>
@@ -349,7 +350,12 @@ struct ConvParams {
   }
 
   bool use_cpu_depthwise3x3_winograd(const at::Tensor& input, const at::Tensor& weight, const std::optional<at::Tensor>& bias) const {
-#if defined(__ARM_NEON__) || (defined(__riscv_v_intrinsic) && __riscv_v_intrinsic>=12000)
+#if defined(__ARM_NEON__) || defined(HAVE_RVV_CPU_DEFINITION) || (defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000)
+#if defined(HAVE_RVV_CPU_DEFINITION)
+    if (at::native::get_cpu_capability() != at::native::CPUCapability::RVV) {
+      return false;
+    }
+#endif
     // Currently only 3x3 depthwise convolutions on tensors of float are supported.
     return (input.ndimension() == 4) &&
            (at::symint::size<T>(input, 1) == groups) &&
@@ -639,6 +645,10 @@ DEFINE_DISPATCH(cudnn_convolution_backward_stub);
 DEFINE_DISPATCH(cudnn_convolution_transpose_backward_stub);
 DEFINE_DISPATCH(slow_conv_transpose3d_backward_stub);
 DEFINE_DISPATCH(convolution_depthwise3x3_winograd_stub);
+#if defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+DEFINE_DISPATCH(convolution_depthwise_rvv_stub);
+DEFINE_DISPATCH(convolution_direct_3x3_rvv_stub);
+#endif
 DEFINE_DISPATCH(miopen_convolution_backward_stub);
 DEFINE_DISPATCH(miopen_convolution_transpose_backward_stub);
 DEFINE_DISPATCH(miopen_depthwise_convolution_backward_stub);
@@ -1747,6 +1757,32 @@ at::Tensor _convolution(
     case ConvBackend::SlowTranspose3d:
       input = input.contiguous(backend_memory_format);
       weight = weight.contiguous(backend_memory_format);
+#if defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+      if ((backend == ConvBackend::Slow2d || backend == ConvBackend::SlowDilated2d) &&
+          input.device().is_cpu() && input.scalar_type() == kFloat &&
+          weight.scalar_type() == kFloat &&
+          (!bias.defined() || bias.scalar_type() == kFloat) &&
+          input.ndimension() == 4 && backend_memory_format == MemoryFormat::Contiguous &&
+          at::native::get_cpu_capability() == at::native::CPUCapability::RVV) {
+        if (params.groups > 1 && params.groups == input.size(1) &&
+            weight.size(0) % params.groups == 0) {
+          output = convolution_depthwise_rvv_stub(
+              kCPU, input, weight, bias.defined() ? bias.contiguous() : bias,
+              params.stride, params.padding, params.dilation, params.groups);
+          break;
+        }
+        if (backend == ConvBackend::Slow2d && params.groups == 1 &&
+            weight.size(2) == 3 && weight.size(3) == 3 &&
+            params.stride[0] == 1 && params.stride[1] == 1 &&
+            params.padding[0] == 1 && params.padding[1] == 1 &&
+            params.dilation[0] == 1 && params.dilation[1] == 1 &&
+            input.size(1) <= 64) {
+          output = convolution_direct_3x3_rvv_stub(
+              kCPU, input, weight, bias.defined() ? bias.contiguous() : bias);
+          break;
+        }
+      }
+#endif
       if (params.groups == 1) {
         output = _convolution_nogroup_backend(input, weight, bias, backend, params);
       } else {

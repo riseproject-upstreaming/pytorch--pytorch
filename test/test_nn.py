@@ -17900,6 +17900,38 @@ class TestNNDeviceType(NNTestCase):
 class TestNNCPU(NNTestCase):
     hw_classification = HardwareClassification.CPU
 
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_activations_and_softmax_tails_cpu(self, device, dtype):
+        torch.manual_seed(717)
+        edge = torch.tensor(
+            [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, -4.0, -0.5, 0.5, 4.0],
+            device=device,
+            dtype=dtype,
+        )
+        tol = {"rtol": 1e-2, "atol": 1e-2} if dtype != torch.float32 else {"rtol": 1e-5, "atol": 1e-5}
+        for n in (1, 13, 67, 259):
+            x = torch.randn(n, device=device, dtype=dtype) * 3.0
+            x[: min(n, edge.numel())] = edge[: min(n, edge.numel())]
+            for fn in (
+                F.relu,
+                lambda t: F.threshold(t, 0.5, -1.0),
+                lambda t: F.leaky_relu(t, 0.1),
+                lambda t: F.hardtanh(t, -1.0, 2.0),
+                F.relu6,
+                F.hardswish,
+                F.hardsigmoid,
+                F.silu,
+                lambda t: F.gelu(t, approximate="none"),
+                lambda t: F.gelu(t, approximate="tanh"),
+            ):
+                self.assertEqual(fn(x), fn(x.double()).to(dtype), equal_nan=True, **tol)
+        sm_in = torch.randn(7, 131, device=device, dtype=dtype)
+        self.assertEqual(F.softmax(sm_in, dim=-1), F.softmax(sm_in.double(), dim=-1).to(dtype), **tol)
+        self.assertEqual(F.log_softmax(sm_in, dim=-1), F.log_softmax(sm_in.double(), dim=-1).to(dtype), **tol)
+        if dtype == torch.float32:
+            big = torch.tensor([1e8, 1e8], device=device, dtype=dtype)
+            self.assertEqual(F.log_softmax(big, dim=-1), F.log_softmax(big.double(), dim=-1).to(dtype), **tol)
+
     @dtypes(torch.float)
     def test_slow_conv3d_empty_stride(self, device, dtype):
         # https://github.com/pytorch/pytorch/issues/121095

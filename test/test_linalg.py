@@ -13928,6 +13928,99 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
         with self.assertRaisesRegex(RuntimeError, r"\|pivot\| <= LD\.size\(-2\)"):
             torch.linalg.ldl_solve(LD, bad, B, hermitian=hermitian)
 
+    @dtypes(torch.half, torch.bfloat16)
+    def test_reduced_precision_gemm_gemv_cpu(self, device, dtype):
+        # Covers all 4 transpose combinations, odd/tail sizes, alpha/beta
+        # edge cases (including beta=0 with NaN in out), and n=1 GEMV.
+        torch.manual_seed(0)
+
+        def make_mat(rows, cols, transpose):
+            if not transpose:
+                return torch.randn(rows, cols, device=device, dtype=dtype)
+            return torch.randn(cols, rows, device=device, dtype=dtype).t()
+
+        shapes = [
+            (1, 1, 1),
+            (1, 17, 33),
+            (17, 1, 33),
+            (7, 9, 13),
+            (31, 19, 37),
+            (65, 17, 260),
+        ]
+        tol_kwargs = (
+            {"rtol": 1e-2, "atol": 2e-2}
+            if dtype == torch.half
+            else {"rtol": 2e-2, "atol": 5e-2}
+        )
+
+        for m, n, k in shapes:
+            for ta in (False, True):
+                for tb in (False, True):
+                    a = make_mat(m, k, ta)
+                    b = make_mat(k, n, tb)
+                    a_f32 = a.float()
+                    b_f32 = b.float()
+
+                    out_mm = torch.mm(a, b)
+                    ref_mm = torch.mm(a_f32, b_f32).to(dtype)
+                    self.assertEqual(out_mm, ref_mm, **tol_kwargs)
+
+                    # beta=0 must not read NaN from input or output tensors.
+                    c_nan = torch.full((m, n), float("nan"), device=device, dtype=dtype)
+                    out_nan = torch.full(
+                        (m, n), float("nan"), device=device, dtype=dtype
+                    )
+                    torch.addmm(c_nan, a, b, alpha=1.0, beta=0.0, out=out_nan)
+                    self.assertFalse(out_nan.isnan().any())
+                    self.assertEqual(out_nan, ref_mm, **tol_kwargs)
+
+        for m, n, k in [(19, 11, 29), (1, 33, 41), (33, 1, 41)]:
+            for ta in (False, True):
+                for tb in (False, True):
+                    a = make_mat(m, k, ta)
+                    b = make_mat(k, n, tb)
+                    c = torch.randn(m, n, device=device, dtype=dtype)
+                    a_f32, b_f32, c_f32 = a.float(), b.float(), c.float()
+                    for alpha in (0.0, 1.0, -1.5):
+                        for beta in (0.0, 0.5, 1.0):
+                            out = torch.addmm(c, a, b, alpha=alpha, beta=beta)
+                            ref = torch.addmm(
+                                c_f32, a_f32, b_f32, alpha=alpha, beta=beta
+                            ).to(dtype)
+                            self.assertEqual(out, ref, **tol_kwargs)
+
+        for m, k in [(17, 33), (33, 41)]:
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            v = torch.randn(k, device=device, dtype=dtype)
+            out_mv = torch.mv(a, v)
+            ref_mv = torch.mv(a.float(), v.float()).to(dtype)
+            self.assertEqual(out_mv, ref_mv, **tol_kwargs)
+
+    @onlyCPU
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_quantized_pack_mm_tails_cpu(self, device, dtype):
+        torch.manual_seed(17)
+        for m, n, k in [(1, 32, 64), (7, 48, 96), (19, 64, 128)]:
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            w_i8 = torch.randint(-128, 127, (n, k), device=device, dtype=torch.int8)
+            scales = torch.randn(n, device=device, dtype=dtype)
+            out_i8 = torch._weight_int8pack_mm(a, w_i8, scales)
+            ref_i8 = ((a.float() @ w_i8.float().t()) * scales.float()).to(dtype)
+            tol = {"rtol": 2e-2, "atol": 5e-2} if dtype != torch.float32 else {"rtol": 1e-3, "atol": 1e-3}
+            self.assertEqual(out_i8, ref_i8, **tol)
+
+            w_i4 = torch.randint(0, 16, (n, k), device=device, dtype=torch.int32)
+            packed = torch._convert_weight_to_int4pack_for_cpu(w_i4, 1)
+            qgroup = 32
+            sz = torch.randn(k // qgroup, n, 2, device=device, dtype=dtype)
+            out_i4 = torch._weight_int4pack_mm_for_cpu(a, packed, qgroup, sz)
+            w_dq = (w_i4.float() - 8.0).view(n, k // qgroup, qgroup)
+            sc = sz[:, :, 0].float().t().unsqueeze(-1)
+            zp = sz[:, :, 1].float().t().unsqueeze(-1)
+            w_ref = (w_dq * sc + zp).reshape(n, k)
+            ref_i4 = (a.float() @ w_ref.t()).to(dtype)
+            self.assertEqual(out_i4, ref_i4, **tol)
+
 
 _GROUPED_MM_CASES = [
     subtest(((16, 256), (32, 256), [64, 128, 192, 256], True), name="2d_2d_regular"),

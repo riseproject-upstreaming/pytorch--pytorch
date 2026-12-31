@@ -28,6 +28,7 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMeta,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     OpDTypes,
     ops,
     precisionOverride,
@@ -302,6 +303,55 @@ class TestBinaryUfuncs(TestCase):
 
 class TestBinaryUfuncsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyCPU
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_arithmetic_tails_and_edge_cases_cpu(self, device, dtype):
+        torch.manual_seed(717)
+        edge = torch.tensor(
+            [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 1.5, -2.25],
+            device=device,
+            dtype=dtype,
+        )
+        for n in (1, 7, 17, 63, 131):
+            a = torch.randn(n, device=device, dtype=dtype)
+            b = torch.randn(n, device=device, dtype=dtype)
+            a[: min(n, edge.numel())] = edge[: min(n, edge.numel())]
+            for fn in (torch.add, torch.sub, torch.mul, torch.div):
+                out = fn(a, b)
+                ref = fn(a.double(), b.double()).to(dtype)
+                self.assertEqual(out, ref, equal_nan=True)
+                out_s = fn(a, 1.25)
+                ref_s = fn(a.double(), 1.25).to(dtype)
+                self.assertEqual(out_s, ref_s, equal_nan=True)
+                out_rs = fn(1.25, a)
+                ref_rs = fn(1.25, a.double()).to(dtype)
+                self.assertEqual(out_rs, ref_rs, equal_nan=True)
+            a_inplace = a.clone()
+            a_inplace.add_(b, alpha=0.5)
+            self.assertEqual(
+                a_inplace, (a.double() + 0.5 * b.double()).to(dtype), equal_nan=True
+            )
+            out_f64 = torch.empty(n, device=device, dtype=torch.float64)
+            torch.add(a, b, out=out_f64)
+            tol = {"rtol": 1e-5, "atol": 1e-5} if dtype == torch.float32 else {"rtol": 1e-2, "atol": 1e-2}
+            self.assertEqual(
+                out_f64,
+                (a.double() + b.double()).to(dtype).double(),
+                equal_nan=True,
+                **tol,
+            )
+            if dtype == torch.float32:
+                for tgt in (torch.bfloat16, torch.float16):
+                    rt = a.to(tgt).to(torch.float32)
+                    self.assertEqual(rt, a.double().to(tgt).double().float(), equal_nan=True)
+                ai = torch.randn(n, device=device, dtype=torch.float32).clamp(-100.0, 100.0)
+                self.assertEqual(ai.to(torch.int8).to(torch.float32), ai.trunc())
+            elif dtype == torch.float16:
+                x_div = torch.full((n,), 100.0, device=device, dtype=dtype)
+                self.assertEqual(x_div.div(1e5), torch.full((n,), 0.001, device=device, dtype=dtype))
+                x_mul = torch.full((n,), 1e-5, device=device, dtype=dtype)
+                self.assertEqual(x_mul.mul(1e5), torch.full((n,), 1.0, device=device, dtype=dtype))
 
     # Generic tests for elementwise binary (AKA binary universal (u) functions (funcs))
     # TODO: below contiguous tensor results are compared with a variety of noncontiguous results.

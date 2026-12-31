@@ -2009,6 +2009,26 @@ class TestUnaryUfuncs(TestCase):
 class TestUnaryUfuncsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU
 
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_exp_tanh_erf_sigmoid_tails_and_edges_cpu(self, device, dtype):
+        torch.manual_seed(717)
+        edge = torch.tensor(
+            [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 0.25, -0.75, 2.5, -8.0, 20.0],
+            device=device,
+            dtype=dtype,
+        )
+        for n in (1, 13, 67, 259):
+            x = torch.randn(n, device=device, dtype=dtype) * 4.0
+            x[: min(n, edge.numel())] = edge[: min(n, edge.numel())]
+            for fn in (torch.exp, torch.tanh, torch.erf, torch.sigmoid):
+                out = fn(x)
+                ref = fn(x.double()).to(dtype)
+                tol = {"rtol": 1e-2, "atol": 1e-2} if dtype != torch.float32 else {"rtol": 1e-5, "atol": 1e-6}
+                self.assertEqual(out, ref, equal_nan=True, **tol)
+            out_f64 = torch.empty(n, device=device, dtype=torch.float64)
+            torch.exp(x, out=out_f64)
+            self.assertEqual(out_f64, torch.exp(x.double()).to(dtype).double(), equal_nan=True, rtol=1e-2, atol=1e-2)
+
     def test_op_invert(self, device):
         res = 0xFFFF - torch.arange(127, dtype=torch.int8)
         for dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):

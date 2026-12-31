@@ -15,6 +15,7 @@
 #include <arm_neon.h>
 #elif defined(__riscv_v_intrinsic) && __riscv_v_intrinsic>=12000
 #include <riscv_vector.h>
+#include <ATen/native/cpu/RvvConvKernels.h>
 #endif
 
 namespace at::native {
@@ -327,8 +328,13 @@ inline void winograd_f2k3_kernel_transform__rvv(
 }
 
 inline vfloat32m1x4_t v4f_transpose4x4__rvv(const vfloat32m1x4_t m) {
-  vfloat32m1x4_t ret;
-  __riscv_vsseg4e32_v_f32m1x4((float*)(&ret), m, 4);
+  float tmp[16];
+  __riscv_vsseg4e32_v_f32m1x4(tmp, m, 4);
+  vfloat32m1x4_t ret{};
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 0, __riscv_vle32_v_f32m1(tmp + 0, 4));
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 1, __riscv_vle32_v_f32m1(tmp + 4, 4));
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 2, __riscv_vle32_v_f32m1(tmp + 8, 4));
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 3, __riscv_vle32_v_f32m1(tmp + 12, 4));
   return ret;
 }
 
@@ -339,7 +345,7 @@ void convolution_depthwise3x3_winograd_impl(
     const float* const bias,
     float* const output) {
 
-  vbool32_t mask = __riscv_vreinterpret_v_u32m1_b32(__riscv_vmv_v_x_u32m1((uint32_t)(1 << 1),2));
+  const vbool32_t mask = __riscv_vmseq_vx_u32m1_b32(__riscv_vid_v_u32m1(4), 1, 4);
   const vfloat32m1_t vbias = __riscv_vfmerge_vfm_f32m1(__riscv_vfmv_v_f_f32m1(0.0, 4), *bias, mask, 4);
   vfloat32m1x4_t kernel_tile;
 
@@ -372,16 +378,37 @@ void convolution_depthwise3x3_winograd_impl(
   winograd_f2k3_input_transform_inplace__rvv(                                  \
       &input_tile);                                                            \
                                                                                \
-  for (const auto row : c10::irange(4)) {                                      \
-    vfloat32m1_t input_mul_kernel =                                            \
-         __riscv_vfmul_vv_f32m1(                                               \
-           __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 4),            \
-           __riscv_vle32_v_f32m1((float*)&kernel_tile + row * 4, 4),           \
-           4);                                                                 \
-    __riscv_vse32_v_f32m1(                                                     \
-      (float*)&input_tile + row * 4,                                           \
-      input_mul_kernel,                                                        \
-      4);                                                                      \
+  {                                                                            \
+    vfloat32m1x4_t mul_tile = input_tile;                                      \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        0,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 0),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 0),                      \
+            4));                                                               \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        1,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 1),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 1),                      \
+            4));                                                               \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        2,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 2),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 2),                      \
+            4));                                                               \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        3,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 3),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 3),                      \
+            4));                                                               \
+    input_tile = mul_tile;                                                     \
   }                                                                            \
                                                                                \
   vfloat32m1_t val = __riscv_vget_v_f32m1x4_f32m1(input_tile, 1);              \
@@ -406,22 +433,26 @@ void convolution_depthwise3x3_winograd_impl(
       if (ih >= 0 && iw >= 0 && ih + 3 < args.in_rows &&
                   iw + 3 < args.in_cols && 2 * oth + 1 < args.out_rows &&
                   2 * otw + 1 < args.out_cols) [[likely]] {
-        vfloat32m1x4_t input_tile;
-        for (const auto row : c10::irange(4)) {
-          __riscv_vse32_v_f32m1(
-            (float*)&input_tile + row * 4,
-            __riscv_vle32_v_f32m1(input + (ih + row) * args.in_cols + iw, 4),
-            4);
-        }
+        vfloat32m1x4_t input_tile{};
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 0, __riscv_vle32_v_f32m1(input + (ih + 0) * args.in_cols + iw, 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 1, __riscv_vle32_v_f32m1(input + (ih + 1) * args.in_cols + iw, 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 2, __riscv_vle32_v_f32m1(input + (ih + 2) * args.in_cols + iw, 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 3, __riscv_vle32_v_f32m1(input + (ih + 3) * args.in_cols + iw, 4));
 
         TILE;
 
-        for (const auto row : c10::irange(2)) {
-          __riscv_vse32_v_f32m1(
-              output + (oth * 2 + row) * args.out_cols + otw * 2,
-              __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 2),
-              2);
-        }
+        __riscv_vse32_v_f32m1(
+            output + (oth * 2 + 0) * args.out_cols + otw * 2,
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 0),
+            2);
+        __riscv_vse32_v_f32m1(
+            output + (oth * 2 + 1) * args.out_cols + otw * 2,
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 1),
+            2);
       } else {
         float block[4][4];
         for (const auto row : c10::irange(4)) {
@@ -435,23 +466,23 @@ void convolution_depthwise3x3_winograd_impl(
           }
         }
 
-        vfloat32m1x4_t input_tile;
-        for (const auto row : c10::irange(4)) {
-          __riscv_vse32_v_f32m1(
-            (float*)&input_tile + row * 4,
-            __riscv_vle32_v_f32m1(&block[row][0], 4),
-            4);
-        }
+        vfloat32m1x4_t input_tile{};
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 0, __riscv_vle32_v_f32m1(&block[0][0], 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 1, __riscv_vle32_v_f32m1(&block[1][0], 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 2, __riscv_vle32_v_f32m1(&block[2][0], 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 3, __riscv_vle32_v_f32m1(&block[3][0], 4));
 
         TILE;
 
         float oblock[2][2];
-        for (const auto row : c10::irange(2)) {
-          __riscv_vse32_v_f32m1(
-            &oblock[row][0],
-            __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 2),
-            2);
-        }
+        __riscv_vse32_v_f32m1(
+            &oblock[0][0], __riscv_vget_v_f32m1x4_f32m1(input_tile, 0), 2);
+        __riscv_vse32_v_f32m1(
+            &oblock[1][0], __riscv_vget_v_f32m1x4_f32m1(input_tile, 1), 2);
         for (const auto row : c10::irange(2)) {
           for (const auto col : c10::irange(2)) {
             if (2 * oth + row < args.out_rows &&
@@ -535,8 +566,111 @@ Tensor _convolution_depthwise3x3_winograd(
   return output;
 }
 
+#if defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+Tensor _convolution_depthwise_rvv(
+    const Tensor& input,
+    const Tensor& weight,
+    const Tensor& bias_potentially_undefined,
+    const IntArrayRef stride,
+    const IntArrayRef padding,
+    const IntArrayRef dilation,
+    const int64_t groups) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const int64_t batch = input.size(0);
+  const int64_t in_c = input.size(1);
+  const int64_t in_h = input.size(2);
+  const int64_t in_w = input.size(3);
+  const int64_t out_c = weight.size(0);
+  const int64_t kH = weight.size(2);
+  const int64_t kW = weight.size(3);
+  const int64_t dH = stride[0];
+  const int64_t dW = stride[1];
+  const int64_t padH = padding[0];
+  const int64_t padW = padding[1];
+  const int64_t dilH = dilation[0];
+  const int64_t dilW = dilation[1];
+  const int64_t out_h = (in_h + 2 * padH - dilH * (kH - 1) - 1) / dH + 1;
+  const int64_t out_w = (in_w + 2 * padW - dilW * (kW - 1) - 1) / dW + 1;
+
+  Tensor output = at::empty({batch, out_c, out_h, out_w}, input.options());
+  const float* in_data = input.const_data_ptr<float>();
+  const float* w_data = weight.const_data_ptr<float>();
+  const float* b_data = bias_potentially_undefined.defined()
+      ? bias_potentially_undefined.const_data_ptr<float>()
+      : nullptr;
+  float* out_data = output.data_ptr<float>();
+
+  const int64_t in_hw = in_h * in_w;
+  const int64_t out_hw = out_h * out_w;
+  const int64_t k_hw = kH * kW;
+  const int64_t multiplier = out_c / groups;
+
+  at::parallel_for(0, batch * out_c, 0, [&](int64_t start, int64_t end) {
+    for (const auto idx : c10::irange(start, end)) {
+      const int64_t n = idx / out_c;
+      const int64_t oc = idx % out_c;
+      const int64_t ic = oc / multiplier;
+      const float bias_val = b_data ? b_data[oc] : 0.0f;
+      rvv_conv::depthwise_conv2d_plane_f32_rvv(
+          in_data + (n * in_c + ic) * in_hw,
+          w_data + oc * k_hw,
+          bias_val,
+          out_data + idx * out_hw,
+          in_h, in_w, out_h, out_w,
+          kH, kW, dH, dW, padH, padW, dilH, dilW);
+    }
+  });
+  return output;
+#else
+  TORCH_INTERNAL_ASSERT(false, "convolution_depthwise_rvv_stub called without RVV support");
+#endif
+}
+
+Tensor _convolution_direct_3x3_rvv(
+    const Tensor& input,
+    const Tensor& weight,
+    const Tensor& bias_potentially_undefined) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  const int64_t batch = input.size(0);
+  const int64_t in_c = input.size(1);
+  const int64_t H = input.size(2);
+  const int64_t W = input.size(3);
+  const int64_t out_c = weight.size(0);
+  Tensor output = at::empty({batch, out_c, H, W}, input.options());
+  const float* in_data = input.const_data_ptr<float>();
+  const float* w_data = weight.const_data_ptr<float>();
+  const float* b_data = bias_potentially_undefined.defined()
+      ? bias_potentially_undefined.const_data_ptr<float>()
+      : nullptr;
+  float* out_data = output.data_ptr<float>();
+  const int64_t hw = H * W;
+
+  at::parallel_for(0, batch * out_c, 0, [&](int64_t start, int64_t end) {
+    for (const auto idx : c10::irange(start, end)) {
+      const int64_t n = idx / out_c;
+      const int64_t oc = idx % out_c;
+      const float bias_val = b_data ? b_data[oc] : 0.0f;
+      rvv_conv::direct_conv2d_3x3_s1p1_oc_f32_rvv(
+          in_data + n * in_c * hw,
+          w_data + oc * in_c * 9,
+          bias_val,
+          out_data + idx * hw,
+          in_c, H, W);
+    }
+  });
+  return output;
+#else
+  TORCH_INTERNAL_ASSERT(false, "convolution_direct_3x3_rvv_stub called without RVV support");
+#endif
+}
+#endif // defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+
 }  // namespace
 
 ALSO_REGISTER_AVX512_DISPATCH(convolution_depthwise3x3_winograd_stub, &_convolution_depthwise3x3_winograd)
+#if defined(HAVE_RVV_CPU_DEFINITION) && !defined(C10_MOBILE)
+ALSO_REGISTER_RVV_DISPATCH(convolution_depthwise_rvv_stub, &_convolution_depthwise_rvv)
+ALSO_REGISTER_RVV_DISPATCH(convolution_direct_3x3_rvv_stub, &_convolution_direct_3x3_rvv)
+#endif
 
 }  // namespace at::native

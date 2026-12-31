@@ -17,6 +17,11 @@
 #include <c10/util/TypeSafeSignMath.h>
 #include <c10/util/generic_math.h>
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvElementwiseKernels.h>
+#endif
+
 namespace at::native {
 
 namespace {
@@ -123,7 +128,147 @@ void atan2_kernel(TensorIteratorBase& iter) {
       kHalf, kBFloat16, TYPE, NAME, __VA_ARGS__)
 #endif
 
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+template <rvv_ew::BinOp Op>
+bool try_rvv_binary_kernel(TensorIteratorBase& iter, float alpha = 1.0f) {
+  if (iter.ntensors() != 3) {
+    return false;
+  }
+  const auto dtype = iter.common_dtype();
+  if (iter.dtype(0) != dtype || iter.dtype(1) != dtype || iter.dtype(2) != dtype) {
+    return false;
+  }
+  if (dtype != kFloat && dtype != kBFloat16
+#if defined(HAVE_RVV_ZVFH)
+      && !(dtype == kHalf && at::cpu::is_riscv_zvfh_supported())
+#endif
+  ) {
+    return false;
+  }
+  const int64_t elem_size = elementSize(dtype);
+  if (!iter.is_contiguous() &&
+      !(iter.ndim() == 1 && iter.strides(0)[0] == elem_size &&
+        (iter.strides(1)[0] == elem_size || iter.strides(1)[0] == 0) &&
+        (iter.strides(2)[0] == elem_size || iter.strides(2)[0] == 0))) {
+    return false;
+  }
+  const bool use_orig_b =
+      (Op == rvv_ew::BinOp::Mul || Op == rvv_ew::BinOp::Div) &&
+      at::isReducedFloatingType(dtype) && iter.is_scalar(2) &&
+      iter.data_ptr(2) != nullptr;
+  const float orig_b =
+      use_orig_b ? iter.original_scalar_value<float>(2) : 0.0f;
+  const bool use_orig_a =
+      (Op == rvv_ew::BinOp::Mul || Op == rvv_ew::BinOp::Div) &&
+      at::isReducedFloatingType(dtype) && iter.is_scalar(1) &&
+      iter.data_ptr(1) != nullptr;
+  const float orig_a =
+      use_orig_a ? iter.original_scalar_value<float>(1) : 0.0f;
+  iter.for_each([=](char** data, const int64_t* s, int64_t n) {
+    if (dtype == kFloat) {
+      auto* out = reinterpret_cast<float*>(data[0]);
+      const auto* a = reinterpret_cast<const float*>(data[1]);
+      const auto* b = reinterpret_cast<const float*>(data[2]);
+      if (s[1] == elem_size && s[2] == elem_size) {
+        rvv_ew::binary_vv_f32_rvv<Op>(out, a, b, alpha, n);
+      } else if (s[1] == elem_size && s[2] == 0) {
+        rvv_ew::binary_vf_f32_rvv<Op>(out, a, *b, alpha, n);
+      } else if (s[1] == 0 && s[2] == elem_size) {
+        rvv_ew::binary_fv_f32_rvv<Op>(out, *a, b, alpha, n);
+      } else {
+        for (int64_t i = 0; i < n; ++i) {
+          float av = *reinterpret_cast<const float*>(data[1] + i * s[1]);
+          float bv = *reinterpret_cast<const float*>(data[2] + i * s[2]);
+          float res = (Op == rvv_ew::BinOp::AddAlpha) ? (av + alpha * bv)
+              : (Op == rvv_ew::BinOp::Mul) ? (av * bv) : (av / bv);
+          *reinterpret_cast<float*>(data[0] + i * s[0]) = res;
+        }
+      }
+    } else if (dtype == kBFloat16) {
+      auto* out = reinterpret_cast<uint16_t*>(data[0]);
+      const auto* a = reinterpret_cast<const uint16_t*>(data[1]);
+      const auto* b = reinterpret_cast<const uint16_t*>(data[2]);
+      if (!use_orig_a && !use_orig_b && s[1] == elem_size && s[2] == elem_size) {
+        rvv_ew::binary_vv_bf16_rvv<Op>(out, a, b, alpha, n);
+      } else if (!use_orig_a && s[1] == elem_size && (use_orig_b || s[2] == 0)) {
+        float bv = use_orig_b ? orig_b : static_cast<float>(*reinterpret_cast<const at::BFloat16*>(b));
+        rvv_ew::binary_vf_bf16_rvv<Op>(out, a, bv, alpha, n);
+      } else if (!use_orig_b && (use_orig_a || s[1] == 0) && s[2] == elem_size) {
+        float av = use_orig_a ? orig_a : static_cast<float>(*reinterpret_cast<const at::BFloat16*>(a));
+        rvv_ew::binary_fv_bf16_rvv<Op>(out, av, b, alpha, n);
+      } else {
+        for (int64_t i = 0; i < n; ++i) {
+          float av = use_orig_a ? orig_a : static_cast<float>(*reinterpret_cast<const at::BFloat16*>(data[1] + i * s[1]));
+          float bv = use_orig_b ? orig_b : static_cast<float>(*reinterpret_cast<const at::BFloat16*>(data[2] + i * s[2]));
+          float res = (Op == rvv_ew::BinOp::AddAlpha) ? (av + alpha * bv)
+              : (Op == rvv_ew::BinOp::Mul) ? (av * bv) : (av / bv);
+          *reinterpret_cast<at::BFloat16*>(data[0] + i * s[0]) = static_cast<at::BFloat16>(res);
+        }
+      }
+    }
+#if defined(HAVE_RVV_ZVFH)
+    else if (dtype == kHalf) {
+      auto* out = reinterpret_cast<uint16_t*>(data[0]);
+      const auto* a = reinterpret_cast<const uint16_t*>(data[1]);
+      const auto* b = reinterpret_cast<const uint16_t*>(data[2]);
+      if (!use_orig_a && !use_orig_b && s[1] == elem_size && s[2] == elem_size) {
+        rvv_ew::binary_vv_fp16_zvfh<Op>(out, a, b, alpha, n);
+      } else if (!use_orig_a && s[1] == elem_size && (use_orig_b || s[2] == 0)) {
+        float bv = use_orig_b ? orig_b : static_cast<float>(*reinterpret_cast<const at::Half*>(b));
+        rvv_ew::binary_vf_fp16_zvfh<Op>(out, a, bv, alpha, n);
+      } else if (!use_orig_b && (use_orig_a || s[1] == 0) && s[2] == elem_size) {
+        float av = use_orig_a ? orig_a : static_cast<float>(*reinterpret_cast<const at::Half*>(a));
+        rvv_ew::binary_fv_fp16_zvfh<Op>(out, av, b, alpha, n);
+      } else {
+        for (int64_t i = 0; i < n; ++i) {
+          float av = use_orig_a ? orig_a : static_cast<float>(*reinterpret_cast<const at::Half*>(data[1] + i * s[1]));
+          float bv = use_orig_b ? orig_b : static_cast<float>(*reinterpret_cast<const at::Half*>(data[2] + i * s[2]));
+          float res = (Op == rvv_ew::BinOp::AddAlpha) ? (av + alpha * bv)
+              : (Op == rvv_ew::BinOp::Mul) ? (av * bv) : (av / bv);
+          *reinterpret_cast<at::Half*>(data[0] + i * s[0]) = static_cast<at::Half>(res);
+        }
+      }
+    }
+#endif
+  });
+  iter.cast_outputs();
+  return true;
+}
+
+void add_kernel_rvv(TensorIteratorBase& iter, const Scalar& alpha_scalar) {
+  const auto dtype = iter.common_dtype();
+  if (dtype == kFloat) {
+    if (try_rvv_binary_kernel<rvv_ew::BinOp::AddAlpha>(iter, alpha_scalar.to<float>())) {
+      return;
+    }
+  } else if (dtype == kBFloat16) {
+    if (try_rvv_binary_kernel<rvv_ew::BinOp::AddAlpha>(
+            iter, static_cast<float>(alpha_scalar.to<at::BFloat16>()))) {
+      return;
+    }
+  }
+#if defined(HAVE_RVV_ZVFH)
+  else if (dtype == kHalf && at::cpu::is_riscv_zvfh_supported()) {
+    if (try_rvv_binary_kernel<rvv_ew::BinOp::AddAlpha>(
+            iter, static_cast<float>(alpha_scalar.to<at::Half>()))) {
+      return;
+    }
+  }
+#endif
+  add_stub.DEFAULT(iter, alpha_scalar);
+}
+#elif defined(CPU_CAPABILITY_RVV)
+void add_kernel_rvv(TensorIteratorBase& iter, const Scalar& alpha_scalar) {
+  add_stub.DEFAULT(iter, alpha_scalar);
+}
+#endif // defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+
 void mul_kernel(TensorIteratorBase& iter) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  if (try_rvv_binary_kernel<rvv_ew::BinOp::Mul>(iter)) {
+    return;
+  }
+#endif
   auto dtype = iter.common_dtype();
   if (dtype == ScalarType::Bool) {
     cpu_kernel(iter, [=](bool a, bool b) -> bool { return a && b; });
@@ -166,6 +311,11 @@ void mul_kernel(TensorIteratorBase& iter) {
 }
 
 void div_true_kernel(TensorIteratorBase& iter) {
+#if defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+  if (try_rvv_binary_kernel<rvv_ew::BinOp::Div>(iter)) {
+    return;
+  }
+#endif
   const auto dtype = iter.common_dtype();
   if (iter.is_scalar(2) && iter.data_ptr(2) != nullptr && at::isReducedFloatingType(dtype)) {
     AT_DISPATCH_REDUCED_FLOATING_TYPES(dtype, "div_cpu_reduced_float", [&]() {
@@ -1454,6 +1604,9 @@ void ldexp_kernel(TensorIteratorBase& iter) {
 
 } // namespace
 
+#if defined(CPU_CAPABILITY_RVV)
+REGISTER_RVV_DISPATCH(add_stub, &add_kernel_rvv)
+#endif
 REGISTER_DISPATCH(add_clamp_stub, &add_clamp_kernel)
 REGISTER_DISPATCH(mul_stub, &mul_kernel)
 REGISTER_DISPATCH(div_true_stub, &div_true_kernel)
