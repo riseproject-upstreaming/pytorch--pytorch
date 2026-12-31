@@ -327,8 +327,13 @@ inline void winograd_f2k3_kernel_transform__rvv(
 }
 
 inline vfloat32m1x4_t v4f_transpose4x4__rvv(const vfloat32m1x4_t m) {
-  vfloat32m1x4_t ret;
-  __riscv_vsseg4e32_v_f32m1x4((float*)(&ret), m, 4);
+  float tmp[16];
+  __riscv_vsseg4e32_v_f32m1x4(tmp, m, 4);
+  vfloat32m1x4_t ret{};
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 0, __riscv_vle32_v_f32m1(tmp + 0, 4));
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 1, __riscv_vle32_v_f32m1(tmp + 4, 4));
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 2, __riscv_vle32_v_f32m1(tmp + 8, 4));
+  ret = __riscv_vset_v_f32m1_f32m1x4(ret, 3, __riscv_vle32_v_f32m1(tmp + 12, 4));
   return ret;
 }
 
@@ -339,7 +344,7 @@ void convolution_depthwise3x3_winograd_impl(
     const float* const bias,
     float* const output) {
 
-  vbool32_t mask = __riscv_vreinterpret_v_u32m1_b32(__riscv_vmv_v_x_u32m1((uint32_t)(1 << 1),2));
+  const vbool32_t mask = __riscv_vmseq_vx_u32m1_b32(__riscv_vid_v_u32m1(4), 1, 4);
   const vfloat32m1_t vbias = __riscv_vfmerge_vfm_f32m1(__riscv_vfmv_v_f_f32m1(0.0, 4), *bias, mask, 4);
   vfloat32m1x4_t kernel_tile;
 
@@ -372,16 +377,37 @@ void convolution_depthwise3x3_winograd_impl(
   winograd_f2k3_input_transform_inplace__rvv(                                  \
       &input_tile);                                                            \
                                                                                \
-  for (const auto row : c10::irange(4)) {                                      \
-    vfloat32m1_t input_mul_kernel =                                            \
-         __riscv_vfmul_vv_f32m1(                                               \
-           __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 4),            \
-           __riscv_vle32_v_f32m1((float*)&kernel_tile + row * 4, 4),           \
-           4);                                                                 \
-    __riscv_vse32_v_f32m1(                                                     \
-      (float*)&input_tile + row * 4,                                           \
-      input_mul_kernel,                                                        \
-      4);                                                                      \
+  {                                                                            \
+    vfloat32m1x4_t mul_tile = input_tile;                                      \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        0,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 0),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 0),                      \
+            4));                                                               \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        1,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 1),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 1),                      \
+            4));                                                               \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        2,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 2),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 2),                      \
+            4));                                                               \
+    mul_tile = __riscv_vset_v_f32m1_f32m1x4(                                   \
+        mul_tile,                                                              \
+        3,                                                                     \
+        __riscv_vfmul_vv_f32m1(                                                \
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 3),                       \
+            __riscv_vget_v_f32m1x4_f32m1(kernel_tile, 3),                      \
+            4));                                                               \
+    input_tile = mul_tile;                                                     \
   }                                                                            \
                                                                                \
   vfloat32m1_t val = __riscv_vget_v_f32m1x4_f32m1(input_tile, 1);              \
@@ -406,22 +432,26 @@ void convolution_depthwise3x3_winograd_impl(
       if (ih >= 0 && iw >= 0 && ih + 3 < args.in_rows &&
                   iw + 3 < args.in_cols && 2 * oth + 1 < args.out_rows &&
                   2 * otw + 1 < args.out_cols) [[likely]] {
-        vfloat32m1x4_t input_tile;
-        for (const auto row : c10::irange(4)) {
-          __riscv_vse32_v_f32m1(
-            (float*)&input_tile + row * 4,
-            __riscv_vle32_v_f32m1(input + (ih + row) * args.in_cols + iw, 4),
-            4);
-        }
+        vfloat32m1x4_t input_tile{};
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 0, __riscv_vle32_v_f32m1(input + (ih + 0) * args.in_cols + iw, 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 1, __riscv_vle32_v_f32m1(input + (ih + 1) * args.in_cols + iw, 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 2, __riscv_vle32_v_f32m1(input + (ih + 2) * args.in_cols + iw, 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 3, __riscv_vle32_v_f32m1(input + (ih + 3) * args.in_cols + iw, 4));
 
         TILE;
 
-        for (const auto row : c10::irange(2)) {
-          __riscv_vse32_v_f32m1(
-              output + (oth * 2 + row) * args.out_cols + otw * 2,
-              __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 2),
-              2);
-        }
+        __riscv_vse32_v_f32m1(
+            output + (oth * 2 + 0) * args.out_cols + otw * 2,
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 0),
+            2);
+        __riscv_vse32_v_f32m1(
+            output + (oth * 2 + 1) * args.out_cols + otw * 2,
+            __riscv_vget_v_f32m1x4_f32m1(input_tile, 1),
+            2);
       } else {
         float block[4][4];
         for (const auto row : c10::irange(4)) {
@@ -435,23 +465,23 @@ void convolution_depthwise3x3_winograd_impl(
           }
         }
 
-        vfloat32m1x4_t input_tile;
-        for (const auto row : c10::irange(4)) {
-          __riscv_vse32_v_f32m1(
-            (float*)&input_tile + row * 4,
-            __riscv_vle32_v_f32m1(&block[row][0], 4),
-            4);
-        }
+        vfloat32m1x4_t input_tile{};
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 0, __riscv_vle32_v_f32m1(&block[0][0], 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 1, __riscv_vle32_v_f32m1(&block[1][0], 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 2, __riscv_vle32_v_f32m1(&block[2][0], 4));
+        input_tile = __riscv_vset_v_f32m1_f32m1x4(
+            input_tile, 3, __riscv_vle32_v_f32m1(&block[3][0], 4));
 
         TILE;
 
         float oblock[2][2];
-        for (const auto row : c10::irange(2)) {
-          __riscv_vse32_v_f32m1(
-            &oblock[row][0],
-            __riscv_vle32_v_f32m1((float*)&input_tile + row * 4, 2),
-            2);
-        }
+        __riscv_vse32_v_f32m1(
+            &oblock[0][0], __riscv_vget_v_f32m1x4_f32m1(input_tile, 0), 2);
+        __riscv_vse32_v_f32m1(
+            &oblock[1][0], __riscv_vget_v_f32m1x4_f32m1(input_tile, 1), 2);
         for (const auto row : c10::irange(2)) {
           for (const auto col : c10::irange(2)) {
             if (2 * oth + row < args.out_rows &&

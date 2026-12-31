@@ -4422,6 +4422,39 @@ class TestConvolutionNNCPU(NNTestCase):
                 output = m(input)
                 self.assertEqual(output, output_ng, rtol=1e-2, atol=1e-5)
 
+    # Regression test for https://github.com/pytorch/pytorch/issues/211712
+    # Exercises the 3x3 depthwise Winograd inference path across odd/even
+    # spatial sizes and checks parity against a non-Winograd FP64 reference.
+    @dtypes(torch.float)
+    def test_conv2d_depthwise_3x3_winograd_parity(self, device, dtype):
+        torch.manual_seed(0)
+        shapes = [(4, 4), (7, 9), (28, 28), (31, 33)]
+        with torch.backends.mkldnn.flags(enabled=False):
+            for h, w in shapes:
+                for padding in (0, 1):
+                    for use_bias in (False, True):
+                        c = 4
+                        x = torch.randn(2, c, h, w, dtype=dtype, device=device)
+                        weight = torch.randn(c, 1, 3, 3, dtype=dtype, device=device)
+                        bias = (
+                            torch.randn(c, dtype=dtype, device=device)
+                            if use_bias
+                            else None
+                        )
+                        with torch.no_grad():
+                            out = F.conv2d(
+                                x, weight, bias, stride=1, padding=padding, groups=c
+                            )
+                        ref = F.conv2d(
+                            x.double(),
+                            weight.double(),
+                            bias.double() if bias is not None else None,
+                            stride=1,
+                            padding=padding,
+                            groups=c,
+                        ).to(dtype)
+                        self.assertEqual(out, ref, rtol=1e-3, atol=1e-4)
+
 
 class TestConvolutionNNCUDA(NNTestCase):
     """CUDA/cuDNN-specific convolution tests."""
