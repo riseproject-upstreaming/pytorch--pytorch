@@ -13928,6 +13928,74 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
         with self.assertRaisesRegex(RuntimeError, r"\|pivot\| <= LD\.size\(-2\)"):
             torch.linalg.ldl_solve(LD, bad, B, hermitian=hermitian)
 
+    @dtypes(torch.half)
+    def test_reduced_precision_gemm_gemv_cpu(self, device, dtype):
+        # Covers all 4 transpose combinations, odd/tail sizes, alpha/beta
+        # edge cases (including beta=0 with NaN in out), and n=1 GEMV.
+        torch.manual_seed(0)
+
+        def make_mat(rows, cols, transpose):
+            if not transpose:
+                return torch.randn(rows, cols, device=device, dtype=dtype)
+            return torch.randn(cols, rows, device=device, dtype=dtype).t()
+
+        shapes = [
+            (1, 1, 1),
+            (1, 17, 33),
+            (17, 1, 33),
+            (7, 9, 13),
+            (31, 19, 37),
+            (65, 17, 260),
+        ]
+        tol_kwargs = (
+            {"rtol": 1e-2, "atol": 2e-2}
+            if dtype == torch.half
+            else {"rtol": 2e-2, "atol": 5e-2}
+        )
+
+        for m, n, k in shapes:
+            for ta in (False, True):
+                for tb in (False, True):
+                    a = make_mat(m, k, ta)
+                    b = make_mat(k, n, tb)
+                    a_f32 = a.float()
+                    b_f32 = b.float()
+
+                    out_mm = torch.mm(a, b)
+                    ref_mm = torch.mm(a_f32, b_f32).to(dtype)
+                    self.assertEqual(out_mm, ref_mm, **tol_kwargs)
+
+                    # beta=0 must not read NaN from input or output tensors.
+                    c_nan = torch.full((m, n), float("nan"), device=device, dtype=dtype)
+                    out_nan = torch.full(
+                        (m, n), float("nan"), device=device, dtype=dtype
+                    )
+                    torch.addmm(c_nan, a, b, alpha=1.0, beta=0.0, out=out_nan)
+                    self.assertFalse(out_nan.isnan().any())
+                    self.assertEqual(out_nan, ref_mm, **tol_kwargs)
+
+        for m, n, k in [(19, 11, 29), (1, 33, 41), (33, 1, 41)]:
+            for ta in (False, True):
+                for tb in (False, True):
+                    a = make_mat(m, k, ta)
+                    b = make_mat(k, n, tb)
+                    c = torch.randn(m, n, device=device, dtype=dtype)
+                    a_f32, b_f32, c_f32 = a.float(), b.float(), c.float()
+                    for alpha in (0.0, 1.0, -1.5):
+                        for beta in (0.0, 0.5, 1.0):
+                            out = torch.addmm(c, a, b, alpha=alpha, beta=beta)
+                            ref = torch.addmm(
+                                c_f32, a_f32, b_f32, alpha=alpha, beta=beta
+                            ).to(dtype)
+                            self.assertEqual(out, ref, **tol_kwargs)
+
+        for m, k in [(17, 33), (33, 41)]:
+            a = torch.randn(m, k, device=device, dtype=dtype)
+            v = torch.randn(k, device=device, dtype=dtype)
+            out_mv = torch.mv(a, v)
+            ref_mv = torch.mv(a.float(), v.float()).to(dtype)
+            self.assertEqual(out_mv, ref_mv, **tol_kwargs)
+
 
 _GROUPED_MM_CASES = [
     subtest(((16, 256), (32, 256), [64, 128, 192, 256], True), name="2d_2d_regular"),

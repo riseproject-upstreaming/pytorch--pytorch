@@ -14,6 +14,9 @@
 #if defined(__aarch64__) && !defined(C10_MOBILE)
 #include <arm_neon.h>
 #include <cpuinfo.h>
+#elif defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvGemmKernels.h>
 #endif
 
 namespace at::native {
@@ -389,10 +392,60 @@ dot_with_fp32_arith_no_bfdot(const T* vec1, const T* vec2, int64_t len) {
 #undef DOT_WITH_FP32_ARITH_TAIL_AFTER_MAIN_LOOP_BODY
 
 float fp16_dot_with_fp32_arith(const Half* vec1, const Half* vec2, int64_t len) {
+#if defined(CPU_CAPABILITY_RVV) && defined(HAVE_RVV_ZVFH)
+  if (at::cpu::is_riscv_zvfh_supported()) {
+    static_assert(sizeof(Half) == sizeof(uint16_t));
+    return rvv_gemm::fp16_dot_zvfh(
+        reinterpret_cast<const uint16_t*>(vec1),
+        reinterpret_cast<const uint16_t*>(vec2),
+        len);
+  }
+#endif
   return dot_with_fp32_arith_no_bfdot(vec1, vec2, len);
 }
 
 void fp16_gemv_trans_fp32_arith_by_dot_products(const int m, const int n, const Half* a, const int64_t lda, const Half *x, const float beta, Half* y, int incy) {
+#if defined(CPU_CAPABILITY_RVV) && defined(HAVE_RVV_ZVFH)
+  if (at::cpu::is_riscv_zvfh_supported()) {
+    static_assert(sizeof(Half) == sizeof(uint16_t));
+    const auto* x_u16 = reinterpret_cast<const uint16_t*>(x);
+    const auto* a_u16 = reinterpret_cast<const uint16_t*>(a);
+    parallel_for(0, n, 4, [&](int64_t begin, int64_t end) {
+      int64_t i = begin;
+      for (; i + 4 <= end; i += 4) {
+        float dots[4];
+        rvv_gemm::fp16_dot4_zvfh(
+            x_u16,
+            a_u16 + lda * (i + 0),
+            a_u16 + lda * (i + 1),
+            a_u16 + lda * (i + 2),
+            a_u16 + lda * (i + 3),
+            m,
+            dots);
+        for (int r = 0; r < 4; ++r) {
+          if (beta == 0.0f) {
+            y[(i + r) * incy] = dots[r];
+          } else if (beta == 1.0f) {
+            y[(i + r) * incy] = static_cast<float>(y[(i + r) * incy]) + dots[r];
+          } else {
+            y[(i + r) * incy] = beta * static_cast<float>(y[(i + r) * incy]) + dots[r];
+          }
+        }
+      }
+      for (; i < end; ++i) {
+        float dot = rvv_gemm::fp16_dot_zvfh(x_u16, a_u16 + lda * i, m);
+        if (beta == 0.0f) {
+          y[i * incy] = dot;
+        } else if (beta == 1.0f) {
+          y[i * incy] = static_cast<float>(y[i * incy]) + dot;
+        } else {
+          y[i * incy] = beta * static_cast<float>(y[i * incy]) + dot;
+        }
+      }
+    });
+    return;
+  }
+#endif
   if (beta == 0.0f) {
     parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
       for (const auto i : c10::irange(begin, end)) {

@@ -48,6 +48,12 @@ void fp16_gemv_notrans(
     Half* y,
     const int incy);
 } // namespace at::native::blas_impl
+#elif defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#include <ATen/cpu/Utils.h>
+#include <ATen/native/cpu/RvvGemmKernels.h>
+#include <algorithm>
+#include <limits>
+#include <vector>
 #endif
 
 namespace at::native {
@@ -71,7 +77,11 @@ void scale_(int64_t m, int64_t n, opmath_t alpha, scalar_t *a, int64_t lda) {
 
   for (const auto j : c10::irange(n)) {
     for (const auto i : c10::irange(m)) {
-      a[j * lda + i] *= alpha;
+      if constexpr (std::is_same_v<scalar_t, opmath_t>) {
+        a[j * lda + i] *= alpha;
+      } else {
+        a[j * lda + i] = static_cast<opmath_t>(a[j * lda + i]) * alpha;
+      }
     }
   }
 }
@@ -366,6 +376,101 @@ void gemm_notrans_(
     }
   }
 }
+#elif defined(CPU_CAPABILITY_RVV) && !defined(C10_MOBILE)
+#if defined(HAVE_RVV_ZVFH)
+template <typename out_t>
+void fp16_gemm_rvv_(
+    TransposeType transa,
+    TransposeType transb,
+    int64_t m,
+    int64_t n,
+    int64_t k,
+    float alpha,
+    const at::Half* a,
+    int64_t lda,
+    const at::Half* b,
+    int64_t ldb,
+    float beta,
+    out_t* c,
+    int64_t ldc) {
+  if (m == 0 || n == 0) {
+    return;
+  }
+  if (k == 0 || alpha == 0.0f) {
+    scale_(m, n, beta, c, ldc);
+    return;
+  }
+  if constexpr (std::is_same_v<out_t, at::Half>) {
+    if (n == 1 && transa == TransposeType::Transpose &&
+        transb == TransposeType::NoTranspose && alpha == 1.0f &&
+        k <= std::numeric_limits<int>::max() &&
+        m <= std::numeric_limits<int>::max() &&
+        lda <= std::numeric_limits<int>::max()) {
+      at::native::blas_impl::fp16_gemv_trans(
+          static_cast<int>(k),
+          static_cast<int>(m),
+          1.0f,
+          a,
+          static_cast<int>(lda),
+          b,
+          1,
+          beta,
+          c,
+          1);
+      return;
+    }
+  }
+
+  static_assert(sizeof(at::Half) == sizeof(uint16_t));
+  const auto* a_u16 = reinterpret_cast<const uint16_t*>(a);
+  const auto* b_u16 = reinterpret_cast<const uint16_t*>(b);
+  const bool ta = (transa != TransposeType::NoTranspose);
+  const bool tb = (transb != TransposeType::NoTranspose);
+
+  const size_t mr = __riscv_vsetvlmax_e32m2();
+  const int64_t mr_i64 = static_cast<int64_t>(mr);
+  const int64_t m_blocks = (m + mr_i64 - 1) / mr_i64;
+  const int64_t n_blocks = (n + rvv_gemm::kGemmNr - 1) / rvv_gemm::kGemmNr;
+  const int64_t total_blocks = m_blocks * n_blocks;
+  // Use single thread for small GEMMs to avoid parallel_for overhead.
+  const int64_t grain = (k <= (32767 / m) / n) ? total_blocks : 1;
+
+  parallel_for(0, total_blocks, grain, [&](int64_t begin, int64_t end) {
+    std::vector<uint16_t> a_pack;
+    if (ta) {
+      a_pack.resize(rvv_gemm::kGemmKc * mr);
+    }
+    uint16_t* c_f16 = nullptr;
+    float* c_f32 = nullptr;
+    if constexpr (std::is_same_v<out_t, at::Half>) {
+      c_f16 = reinterpret_cast<uint16_t*>(c);
+    } else {
+      c_f32 = c;
+    }
+
+    for (const auto blk : c10::irange(begin, end)) {
+      const int64_t jb = blk / m_blocks;
+      const int64_t ib = blk % m_blocks;
+      const int64_t j0 = jb * rvv_gemm::kGemmNr;
+      const int64_t nr = std::min<int64_t>(rvv_gemm::kGemmNr, n - j0);
+      const int64_t i0 = ib * mr_i64;
+      const size_t vl = __riscv_vsetvl_e32m2(m - i0);
+
+      if (nr == rvv_gemm::kGemmNr) {
+        rvv_gemm::fp16_panel_m2x8_zvfh(
+            ta, tb, vl, k, alpha, beta,
+            a_u16, lda, i0, b_u16, ldb, j0,
+            a_pack.data(), c_f16, c_f32, ldc);
+      } else {
+        rvv_gemm::fp16_panel_m2_tail_zvfh(
+            ta, tb, vl, nr, k, alpha, beta,
+            a_u16, lda, i0, b_u16, ldb, j0,
+            a_pack.data(), c_f16, c_f32, ldc);
+      }
+    }
+  });
+}
+#endif // defined(HAVE_RVV_ZVFH)
 #endif // defined(__aarch64__) && !defined(C10_MOBILE)
 
 #if !defined(C10_MOBILE)
@@ -448,6 +553,14 @@ void gemm_core_(
     const scalar_t *b, int64_t ldb,
     opmath_t beta,
     out_t *c, int64_t ldc) {
+#if defined(CPU_CAPABILITY_RVV) && defined(HAVE_RVV_ZVFH) && !defined(C10_MOBILE)
+  if constexpr (std::is_same_v<scalar_t, at::Half>) {
+    if (at::cpu::is_riscv_zvfh_supported()) {
+      fp16_gemm_rvv_(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+      return;
+    }
+  }
+#endif
   if (transa == TransposeType::NoTranspose &&
       transb == TransposeType::NoTranspose) {
     return gemm_notrans_(m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
