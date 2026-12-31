@@ -7,6 +7,7 @@
 #include <ATen/native/CanUse32BitIndexMath.h>
 #include <ATen/native/ConvolutionMM3d.h>
 #include <ATen/native/ConvUtils.h>
+#include <ATen/native/DispatchStub.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/cpu/DepthwiseConvKernel.h>
 #include <ATen/native/utils/ParamUtils.h>
@@ -349,7 +350,12 @@ struct ConvParams {
   }
 
   bool use_cpu_depthwise3x3_winograd(const at::Tensor& input, const at::Tensor& weight, const std::optional<at::Tensor>& bias) const {
-#if defined(__ARM_NEON__) || (defined(__riscv_v_intrinsic) && __riscv_v_intrinsic>=12000)
+#if defined(__ARM_NEON__) || defined(HAVE_RVV_CPU_DEFINITION) || (defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000)
+#if defined(HAVE_RVV_CPU_DEFINITION)
+    if (at::native::get_cpu_capability() != at::native::CPUCapability::RVV) {
+      return false;
+    }
+#endif
     // Currently only 3x3 depthwise convolutions on tensors of float are supported.
     return (input.ndimension() == 4) &&
            (at::symint::size<T>(input, 1) == groups) &&
